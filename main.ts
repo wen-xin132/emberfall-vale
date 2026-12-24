@@ -1,123 +1,80 @@
-// Emberfall Vale — The Lantern Road, hand-in courier.
+// Emberfall Vale hand-in program.
 //
-// This small program is the whole delivery step for the entry: it mirrors the
-// playable tree in game/ and the stills in screenshots/ into the drop zone,
-// then asks the vendored make.fun library to describe that exact parcel as
-// dossier.json. Nothing here talks to the network and nothing is built; the
-// files that ship are the files already sitting in this repository.
+// Copies the playable bundle and its screenshots into the output folder,
+// then asks the vendored builder to seal everything into dossier.json.
+// Nothing here talks to the network; it only shuffles local files around.
 //
-// Checking it by hand from the repository root:
-//
-//   MAKEFUN_OUTPUT_DIR=out node main.ts
-//
-// That leaves out/game/, out/screenshots/ and out/dossier.json to inspect.
-// When MAKEFUN_OUTPUT_DIR is not set, the parcel goes to /output instead,
-// which is where the scorer expects to pick it up.
+// Local check:  MAKEFUN_OUTPUT_DIR=out node main.ts
+// (Node 22 runs this TypeScript entry directly, standard library only.)
 
-import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, extname, join, resolve } from 'node:path';
+import { cpSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
 
-// Where this file lives is the repository root, so every source path below is
-// anchored here rather than to whatever directory the shell happens to be in.
-const repoRoot = dirname(fileURLToPath(import.meta.url));
-const dropZone = resolve(process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
+// Where this script lives, and where the sealed parcel should land.
+const bundleRoot = fileURLToPath(new URL('.', import.meta.url));
+const dropDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const gameFolder = join(repoRoot, 'game');
-const stillsFolder = join(repoRoot, 'screenshots');
-const vendorLibrary = join(repoRoot, 'vendor', 'makefun-game.ts');
+// --- Preflight -----------------------------------------------------------
+// Fail loudly and early if the bundle is incomplete, rather than sealing
+// a parcel that the reviewers cannot open.
 
-// The limits the gate grades against, spelled out so a parcel that would be
-// refused later is refused here first, with the same numbers.
-const gateLimits = {
+const entryPage = join(bundleRoot, 'game', 'index.html');
+if (!existsSync(entryPage)) {
+  console.error(`hand-in aborted: missing game entry page at ${entryPage}`);
+  process.exit(1);
+}
+
+const shotDir = join(bundleRoot, 'screenshots');
+const shotNames = existsSync(shotDir)
+  ? readdirSync(shotDir).filter((name) => /\.(png|jpe?g|webp|gif)$/i.test(name))
+  : [];
+if (shotNames.length < 3 || shotNames.length > 4) {
+  console.error(
+    `hand-in aborted: expected 3 to 4 screenshots, found ${shotNames.length} in ${shotDir}`,
+  );
+  process.exit(1);
+}
+
+const builderModule = join(bundleRoot, 'vendor', 'makefun-game.ts');
+if (!existsSync(builderModule)) {
+  console.error(`hand-in aborted: vendored builder not found at ${builderModule}`);
+  process.exit(1);
+}
+
+// --- Stage the parcel ------------------------------------------------------
+// Mirror game/ and screenshots/ into the output folder under the same
+// names, so the dossier builder sees exactly the layout it expects.
+
+mkdirSync(dropDir, { recursive: true });
+cpSync(join(bundleRoot, 'game'), join(dropDir, 'game'), { recursive: true });
+cpSync(shotDir, join(dropDir, 'screenshots'), { recursive: true });
+
+// --- Seal it ---------------------------------------------------------------
+// Size ceilings handed to the builder; anything over budget is rejected
+// there with a DossierError instead of producing a broken dossier.
+
+const limits: DossierCaps = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
   game_max_bytes: 50331648,
+  game_path_max_bytes: 1000,
 };
 
-const stillExtensions = new Set(['.png', '.jpg', '.jpeg']);
-
-/** Stop the hand-in with a plain reason and a failing exit code. */
-function bail(reason: string): never {
-  console.error(`Emberfall Vale hand-in stopped: ${reason}`);
-  process.exit(1);
-}
-
-/** Insist that `absolutePath` is present and is an ordinary file. */
-function insistOnFile(absolutePath: string, description: string): void {
-  if (!existsSync(absolutePath)) bail(`${description} is missing (${absolutePath})`);
-  if (!statSync(absolutePath).isFile()) bail(`${description} is not a regular file (${absolutePath})`);
-}
-
-/** The screenshot file names in `folder`, in name order, images only. */
-function stillNamesIn(folder: string): string[] {
-  if (!existsSync(folder)) bail(`screenshots folder is missing (${folder})`);
-  if (!statSync(folder).isDirectory()) bail(`screenshots path is not a folder (${folder})`);
-  return readdirSync(folder, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && stillExtensions.has(extname(entry.name).toLowerCase()))
-    .map((entry) => entry.name)
-    .sort();
-}
-
-interface MirrorTally {
-  fileCount: number;
-  byteCount: number;
-}
-
-/**
- * Copy a folder tree file by file, creating folders as needed, and report
- * how much was carried across. Anything that is neither a folder nor a
- * regular file (a link, a socket, ...) stops the hand-in instead of being
- * silently skipped.
- */
-function mirrorFolder(sourceFolder: string, targetFolder: string): MirrorTally {
-  mkdirSync(targetFolder, { recursive: true });
-  const tally: MirrorTally = { fileCount: 0, byteCount: 0 };
-  const entries = readdirSync(sourceFolder, { withFileTypes: true })
-    .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
-  for (const entry of entries) {
-    const from = join(sourceFolder, entry.name);
-    const to = join(targetFolder, entry.name);
-    if (entry.isDirectory()) {
-      const nested = mirrorFolder(from, to);
-      tally.fileCount += nested.fileCount;
-      tally.byteCount += nested.byteCount;
-    } else if (entry.isFile()) {
-      copyFileSync(from, to);
-      tally.fileCount += 1;
-      tally.byteCount += statSync(from).size;
-    } else {
-      bail(`refusing to copy non-regular entry ${from}`);
-    }
+try {
+  const sealed = buildDossier(dropDir, limits);
+  writeFileSync(join(dropDir, 'dossier.json'), sealed);
+  const sealedBytes = Buffer.byteLength(sealed);
+  console.log(
+    `Emberfall Vale sealed: dossier.json ${sealedBytes} bytes ` +
+      `(${shotNames.length} screenshots) -> ${dropDir}`,
+  );
+} catch (problem) {
+  if (problem instanceof DossierError) {
+    console.error(`hand-in rejected by dossier builder: ${problem.message}`);
+    process.exit(1);
   }
-  return tally;
+  throw problem;
 }
-
-// --- Preflight: fail before copying anything if the parcel is incomplete. ---
-insistOnFile(vendorLibrary, 'vendored make.fun library');
-insistOnFile(join(gameFolder, 'index.html'), 'game entry page game/index.html');
-
-const stillNames = stillNamesIn(stillsFolder);
-if (stillNames.length < 3 || stillNames.length > 4) {
-  bail(`screenshots/ must hold 3 or 4 images, found ${stillNames.length}: ${stillNames.join(', ') || '(none)'}`);
-}
-
-// --- Carry the two folders into the drop zone. ---
-mkdirSync(dropZone, { recursive: true });
-const gameTally = mirrorFolder(gameFolder, join(dropZone, 'game'));
-const stillsTally = mirrorFolder(stillsFolder, join(dropZone, 'screenshots'));
-
-// --- Describe the parcel exactly as delivered. ---
-// Loaded only after the preflight above, so a missing library is reported by
-// our own check rather than as a module-resolution stack trace.
-const { buildDossier } = await import('./vendor/makefun-game.ts');
-const dossierPayload: Uint8Array = buildDossier(dropZone, gateLimits);
-writeFileSync(join(dropZone, 'dossier.json'), dossierPayload);
-
-console.log(
-  `Emberfall Vale parcel delivered to ${dropZone}: ` +
-    `game/ ${gameTally.fileCount} files (${gameTally.byteCount} bytes), ` +
-    `screenshots/ ${stillsTally.fileCount} files (${stillsTally.byteCount} bytes: ${stillNames.join(', ')}), ` +
-    `dossier.json ${dossierPayload.byteLength} bytes`,
-);
