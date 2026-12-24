@@ -1,56 +1,84 @@
 // Emberfall Vale — The Lantern Road
-// A complete top-down open-world adventure in one canvas: a 5200x3800 vale with five
-// regions (Emberfall Village, Pinewood, Lake Miren, Frostpeak, the Sunscar Desert and
-// Castle Dawnspire), roads and a river with bridges, named NPCs with a quest chain,
-// collectible lantern shards, five beacons to light, a horse to ride, sword combat
-// against slimes/wolves/skeletons, a minimap plus a full world map with a quest route,
-// a day/night cycle with weather, and a win state at the Dawn Gate.
-// Every pixel is drawn in code and every sound is synthesised with WebAudio:
-// no libraries, no image or audio assets, no network requests.
+// ---------------------------------------------------------------------------
+// A top-down open-world adventure painted on a single canvas. The vale is
+// 5200 x 3800 world units with eight named landmarks joined by lantern-lined
+// roads: Emberfall Village, Pinewood, Lake Miren, Castle Dawnspire,
+// Frostpeak, the Sunscar Desert, Lantern Harbor and the Old Ember Ruins.
+// You are the Lanternkeeper. Talk to Elder Mira, gather six lantern shards
+// from the wilds, spend one shard at each of the five dark beacons, then
+// wake the Dawn Gate. Travel on foot, swim the river and lake, or whistle
+// for your horse Bramble and gallop. Ten villagers talk and wander, four
+// kinds of foe hunt harder after dark, and a five-minute day turns through
+// dawn, noon, dusk and night with rain, mist and fireflies.
+//
+// The file is organised in layers, each with one job:
+//   1. world data      — landmarks, roads, river, biome rules
+//   2. world building  — seeded scatter, structures, beacons, villagers, foes
+//   3. sound           — every cue and the music loop synthesised in WebAudio
+//   4. input + quest   — keyboard / mouse / touch, objectives, interaction
+//   5. simulation      — hero, steed, villagers, foes, sky, pickups
+//   6. painting        — terrain, flora, structures, figures, atmosphere
+//   7. interface       — compass strip, quest tracker, minimap, atlas, HUD
+// No libraries, no image or audio assets, no network requests: every pixel
+// is drawn in code and every sound is an oscillator.
 
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-const statusEl = document.getElementById('status');
-const params = new URLSearchParams(location.search);
-const SHOT = params.get('shot') || '';
+// ============================ 1. world data ================================
 
-let VW = 1280, VH = 800, DPR = 1;
-function resize() {
-  DPR = Math.min(2, window.devicePixelRatio || 1);
-  VW = window.innerWidth; VH = window.innerHeight;
-  canvas.width = Math.round(VW * DPR); canvas.height = Math.round(VH * DPR);
+const surface = document.getElementById('game');
+const brush = surface.getContext('2d');
+const liveRegion = document.getElementById('status');
+const photoScene = new URLSearchParams(location.search).get('shot') || '';
+
+const view = { w: 1280, h: 800, dpr: 1 };
+function fitSurface() {
+  view.dpr = Math.min(2, window.devicePixelRatio || 1);
+  view.w = window.innerWidth;
+  view.h = window.innerHeight;
+  surface.width = Math.round(view.w * view.dpr);
+  surface.height = Math.round(view.h * view.dpr);
 }
-window.addEventListener('resize', resize); resize();
+window.addEventListener('resize', fitSurface);
+fitSurface();
 
-// ---------- deterministic random helpers ----------
-function mulberry(seed) {
-  let a = seed >>> 0;
-  return () => { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+// A tiny seeded generator so the vale scatters identically on every visit.
+function seededStream(seed) {
+  let state = seed >>> 0;
+  return function next() {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
-const rng = mulberry(20261224);
-const rand = (lo, hi) => lo + rng() * (hi - lo);
-const pick = (arr) => arr[Math.floor(rng() * arr.length)];
-const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-const lerp = (a, b, t) => a + (b - a) * t;
-function hash2(x, y) { let h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return h - Math.floor(h); }
+const dice = seededStream(987654321);
+const between = (lo, hi) => lo + dice() * (hi - lo);
+const choose = (list) => list[Math.floor(dice() * list.length)];
+const clampNum = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const mix = (a, b, t) => a + (b - a) * t;
+const gap = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+function cellHash(x, y) {
+  const s = Math.sin(x * 91.17 + y * 47.31) * 24634.63;
+  return s - Math.floor(s);
+}
+const TAU = Math.PI * 2;
 
-// ---------- world layout ----------
-const WORLD = { w: 5200, h: 3800 };
-const PLACES = [
-  { id: 'village', name: 'Emberfall Village', x: 950, y: 2650, icon: '⌂' },
-  { id: 'pinewood', name: 'Pinewood', x: 750, y: 850, icon: '♣' },
-  { id: 'lake', name: 'Lake Miren', x: 2650, y: 2450, icon: '≈' },
-  { id: 'castle', name: 'Castle Dawnspire', x: 2650, y: 650, icon: '♜' },
-  { id: 'frost', name: 'Frostpeak', x: 4400, y: 750, icon: '▲' },
-  { id: 'desert', name: 'Sunscar Desert', x: 4400, y: 3050, icon: '☀' },
-  { id: 'harbor', name: 'Lantern Harbor', x: 1500, y: 3350, icon: '⚓' },
-  { id: 'ruins', name: 'Old Ember Ruins', x: 3550, y: 1700, icon: '✦' },
-];
-const place = (id) => PLACES.find((p) => p.id === id);
+const VALE = { width: 5200, height: 3800 };
 
-// Roads: polylines joining every landmark, so the whole vale can be crossed on foot or horseback.
-const ROADS = [
+// The eight landmarks: [key, label, x, y, map glyph].
+const LANDMARKS = [
+  ['village', 'Emberfall Village', 950, 2650, '⌂'],
+  ['pinewood', 'Pinewood', 750, 850, '♣'],
+  ['lake', 'Lake Miren', 2650, 2450, '≈'],
+  ['castle', 'Castle Dawnspire', 2650, 650, '♜'],
+  ['frost', 'Frostpeak', 4400, 750, '▲'],
+  ['desert', 'Sunscar Desert', 4400, 3050, '☀'],
+  ['harbor', 'Lantern Harbor', 1500, 3350, '⚓'],
+  ['ruins', 'Old Ember Ruins', 3550, 1700, '✦'],
+].map(([key, label, x, y, glyph]) => ({ key, label, x, y, glyph }));
+
+// Lantern roads: polylines that join every landmark, so the whole vale can
+// be crossed on foot or horseback without ever leaving a lit route.
+const LANTERN_ROUTES = [
   [[950, 2650], [1500, 2500], [2050, 2450], [2650, 2450], [3300, 2650], [3950, 2900], [4400, 3050]],
   [[950, 2650], [900, 1950], [820, 1300], [750, 850], [1400, 700], [2050, 650], [2650, 650]],
   [[2650, 650], [3300, 650], [3950, 700], [4400, 750]],
@@ -59,1114 +87,2781 @@ const ROADS = [
   [[2650, 2450], [3100, 2050], [3550, 1700], [4000, 1200], [4400, 750]],
   [[3550, 1700], [3550, 2400], [3950, 2900]],
 ];
-// River Miren winds from Frostpeak down through the lake to the harbor.
-const RIVER = [[4400, 500], [3900, 900], [3400, 1250], [3000, 1700], [2750, 2150], [2650, 2450], [2350, 2900], [1900, 3200], [1500, 3350], [1100, 3650]];
-const LAKE = { x: 2650, y: 2450, rx: 520, ry: 330 };
+// The River Miren falls from Frostpeak, through the lake, to the harbor.
+const RIVER_POINTS = [
+  [4400, 500], [3900, 900], [3400, 1250], [3000, 1700], [2750, 2150],
+  [2650, 2450], [2350, 2900], [1900, 3200], [1500, 3350], [1100, 3650],
+];
+const LAKE_ELLIPSE = { x: 2650, y: 2450, rx: 520, ry: 330 };
+const BRIDGE_SPANS = [
+  { x: 1900, y: 3200, tilt: 0.5 },
+  { x: 3400, y: 1250, tilt: -0.6 },
+  { x: 1500, y: 3350, tilt: 0.2 },
+];
 
-function distToSeg(px, py, ax, ay, bx, by) {
-  const dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy || 1;
-  const t = clamp(((px - ax) * dx + (py - ay) * dy) / L2, 0, 1);
+function segmentGap(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy || 1;
+  const t = clampNum(((px - ax) * dx + (py - ay) * dy) / len2, 0, 1);
   return Math.hypot(px - (ax + dx * t), py - (ay + dy * t));
 }
-function distToPath(px, py, path) {
-  let m = 1e9;
-  for (let i = 0; i < path.length - 1; i++) m = Math.min(m, distToSeg(px, py, path[i][0], path[i][1], path[i + 1][0], path[i + 1][1]));
-  return m;
+function polylineGap(px, py, points) {
+  let best = Infinity;
+  for (let i = 0; i < points.length - 1; i++) {
+    best = Math.min(best, segmentGap(px, py, points[i][0], points[i][1], points[i + 1][0], points[i + 1][1]));
+  }
+  return best;
 }
-const roadDist = (x, y) => Math.min(...ROADS.map((r) => distToPath(x, y, r)));
-const riverDist = (x, y) => distToPath(x, y, RIVER);
-function inLake(x, y) { const dx = (x - LAKE.x) / LAKE.rx, dy = (y - LAKE.y) / LAKE.ry; return dx * dx + dy * dy < 1; }
-function biomeAt(x, y) {
-  if (inLake(x, y) || riverDist(x, y) < 46) return 'water';
-  if (x > 3850 && y < 1350) return 'snow';
-  if (x > 3750 && y > 2350) return 'desert';
-  if (x < 1500 && y < 1500) return 'pine';
+const roadGap = (x, y) => Math.min(...LANTERN_ROUTES.map((route) => polylineGap(x, y, route)));
+const riverGap = (x, y) => polylineGap(x, y, RIVER_POINTS);
+function insideLake(x, y) {
+  const dx = (x - LAKE_ELLIPSE.x) / LAKE_ELLIPSE.rx;
+  const dy = (y - LAKE_ELLIPSE.y) / LAKE_ELLIPSE.ry;
+  return dx * dx + dy * dy < 1;
+}
+function terrainKindAt(x, y) {
+  if (insideLake(x, y) || riverGap(x, y) < 46) return 'water';
+  if (x > 3850 && y < 1350) return 'snowfield';
+  if (x > 3750 && y > 2350) return 'dunes';
+  if (x < 1500 && y < 1500) return 'pinewood';
   if (y > 3100) return 'shore';
   return 'meadow';
 }
 
-// ---------- scatter: trees, rocks, flowers, lamps, fences ----------
-const solids = [];   // {x,y,r} collision circles
-const decor = [];    // drawn, sorted by y with entities
-function scatter(kind, count, test) {
-  let placed = 0, guard = 0;
+// ========================== 2. world building ==============================
+
+const blockers = []; // collision circles {x, y, r}
+const flora = [];    // scattered decoration, depth-sorted when painted
+
+const SOLID_FLORA = { pine: 16, oak: 16, palm: 16, cactus: 16, rock: 26 };
+function scatterFlora(kind, count, accepts) {
+  let placed = 0;
+  let guard = 0;
   while (placed < count && guard++ < count * 40) {
-    const x = rand(90, WORLD.w - 90), y = rand(90, WORLD.h - 90);
-    if (roadDist(x, y) < 78 || riverDist(x, y) < 85 || inLake(x, y)) continue;
-    if (PLACES.some((p) => Math.hypot(x - p.x, y - p.y) < 210)) continue;
-    const b = biomeAt(x, y);
-    if (!test(b, x, y)) continue;
-    const o = { kind, x, y, s: rand(0.8, 1.35), seed: rng() * 1000, hue: rng() };
-    decor.push(o);
-    if (kind === 'pine' || kind === 'oak' || kind === 'palm' || kind === 'rock' || kind === 'cactus') solids.push({ x, y: y + 6, r: kind === 'rock' ? 26 * o.s : 16 * o.s });
+    const x = between(90, VALE.width - 90);
+    const y = between(90, VALE.height - 90);
+    if (roadGap(x, y) < 78 || riverGap(x, y) < 85 || insideLake(x, y)) continue;
+    if (LANDMARKS.some((mark) => Math.hypot(x - mark.x, y - mark.y) < 210)) continue;
+    if (!accepts(terrainKindAt(x, y))) continue;
+    const item = { kind, x, y, scale: between(0.8, 1.35), seed: dice() * 1000, tint: dice() };
+    flora.push(item);
+    if (SOLID_FLORA[kind]) blockers.push({ x, y: y + 6, r: SOLID_FLORA[kind] * item.scale });
     placed++;
   }
 }
-scatter('pine', 340, (b) => b === 'pine' || b === 'snow' || (b === 'meadow' && rng() < 0.25));
-scatter('oak', 260, (b) => b === 'meadow' || b === 'shore');
-scatter('palm', 70, (b) => b === 'desert' || b === 'shore');
-scatter('cactus', 90, (b) => b === 'desert');
-scatter('rock', 150, () => true);
-scatter('flower', 420, (b) => b === 'meadow' || b === 'pine');
-scatter('grass', 700, (b) => b !== 'desert' && b !== 'snow');
-scatter('mushroom', 90, (b) => b === 'pine');
-scatter('shell', 60, (b) => b === 'shore' || b === 'desert');
-// Lantern posts line every road — the Lantern Road itself.
-for (const road of ROADS) {
-  for (let i = 0; i < road.length - 1; i++) {
-    const [ax, ay] = road[i], [bx, by] = road[i + 1];
-    const len = Math.hypot(bx - ax, by - ay), steps = Math.floor(len / 330);
-    for (let sIdx = 1; sIdx <= steps; sIdx++) {
-      const t = sIdx / (steps + 1), x = lerp(ax, bx, t), y = lerp(ay, by, t);
-      const side = (sIdx % 2 ? 1 : -1) * 58, ang = Math.atan2(by - ay, bx - ax) + Math.PI / 2;
-      decor.push({ kind: 'lamp', x: x + Math.cos(ang) * side, y: y + Math.sin(ang) * side, s: 1, seed: rng() * 1000, hue: rng() });
+scatterFlora('pine', 340, (k) => k === 'pinewood' || k === 'snowfield' || (k === 'meadow' && dice() < 0.25));
+scatterFlora('oak', 260, (k) => k === 'meadow' || k === 'shore');
+scatterFlora('palm', 70, (k) => k === 'dunes' || k === 'shore');
+scatterFlora('cactus', 90, (k) => k === 'dunes');
+scatterFlora('rock', 150, () => true);
+scatterFlora('flower', 420, (k) => k === 'meadow' || k === 'pinewood');
+scatterFlora('grass', 700, (k) => k !== 'dunes' && k !== 'snowfield');
+scatterFlora('mushroom', 90, (k) => k === 'pinewood');
+scatterFlora('shell', 60, (k) => k === 'shore' || k === 'dunes');
+
+// Lantern posts alternate along both verges of every road — the Lantern Road.
+for (const route of LANTERN_ROUTES) {
+  for (let i = 0; i < route.length - 1; i++) {
+    const [ax, ay] = route[i];
+    const [bx, by] = route[i + 1];
+    const steps = Math.floor(Math.hypot(bx - ax, by - ay) / 330);
+    for (let s = 1; s <= steps; s++) {
+      const t = s / (steps + 1);
+      const verge = (s % 2 ? 1 : -1) * 58;
+      const sideAngle = Math.atan2(by - ay, bx - ax) + Math.PI / 2;
+      flora.push({
+        kind: 'lamp',
+        x: mix(ax, bx, t) + Math.cos(sideAngle) * verge,
+        y: mix(ay, by, t) + Math.sin(sideAngle) * verge,
+        scale: 1, seed: dice() * 1000, tint: dice(),
+      });
     }
   }
 }
 
-// ---------- buildings & landmarks ----------
-const buildings = [];
-function house(x, y, w, h, wall, roof, label) {
-  buildings.push({ kind: 'house', x, y, w, h, wall, roof, label });
-  solids.push({ x, y, r: Math.max(w, h) * 0.42 });
+// Structures: houses from a table, landmarks placed by hand.
+const structures = [];
+function addStructure(kind, x, y, w, h, extra = {}) {
+  structures.push({ kind, x, y, w, h, ...extra });
 }
-// Emberfall Village around its square and fountain
-house(760, 2480, 150, 120, '#f3e2c2', '#b5523c', 'Bakery');
-house(1140, 2480, 150, 120, '#e8d8f0', '#6b4a8a', 'Inn');
-house(740, 2840, 140, 115, '#d9ecd2', '#4a7a4f', 'Herbalist');
-house(1160, 2840, 140, 115, '#f6dfae', '#a86a2c', 'Smithy');
-house(950, 2320, 170, 130, '#f9ecd4', '#8a3b34', 'Elder’s Hall');
-house(560, 2650, 120, 100, '#e2ecf6', '#3f6186', '');
-house(1340, 2650, 120, 100, '#f6e3e3', '#96505e', '');
-buildings.push({ kind: 'fountain', x: 950, y: 2650, w: 150, h: 150 });
-solids.push({ x: 950, y: 2650, r: 62 });
-buildings.push({ kind: 'windmill', x: 1450, y: 2250, w: 130, h: 190 });
-solids.push({ x: 1450, y: 2250, r: 48 });
-// Market stalls, harbor docks and boats, desert tents, frost cabins
-for (let i = 0; i < 5; i++) buildings.push({ kind: 'stall', x: 800 + i * 78, y: 2765, w: 64, h: 54, hue: i / 5 });
-for (let i = 0; i < 4; i++) buildings.push({ kind: 'boat', x: 1380 + i * 130, y: 3480 + (i % 2) * 70, w: 96, h: 44, hue: i / 4 });
-house(4250, 2900, 130, 105, '#f2ddba', '#c07a3a', 'Oasis Tent');
-house(4580, 3180, 130, 105, '#eed9c0', '#a85f36', '');
-house(4250, 620, 135, 110, '#eef3f8', '#5a7290', 'Frost Cabin');
-house(4580, 880, 135, 110, '#e6eef6', '#47617e', '');
-house(2650, 2820, 140, 110, '#dcefe8', '#2f7a6e', 'Fisher’s Hut');
-buildings.push({ kind: 'castle', x: 2650, y: 560, w: 430, h: 300 });
-solids.push({ x: 2650, y: 560, r: 175 });
-buildings.push({ kind: 'gate', x: 2650, y: 820, w: 190, h: 150 });
-buildings.push({ kind: 'ruin', x: 3550, y: 1700, w: 260, h: 190 });
-solids.push({ x: 3550, y: 1700, r: 90 });
-buildings.push({ kind: 'lighthouse', x: 1280, y: 3520, w: 90, h: 210 });
-solids.push({ x: 1280, y: 3520, r: 40 });
-buildings.push({ kind: 'peak', x: 4620, y: 420, w: 420, h: 330 });
-buildings.push({ kind: 'dune', x: 4750, y: 2700, w: 380, h: 200 });
-buildings.push({ kind: 'dune', x: 4050, y: 3450, w: 340, h: 180 });
-
-// Bridges where roads cross the river
-const BRIDGES = [ { x: 1900, y: 3200, a: 0.5 }, { x: 3400, y: 1250, a: -0.6 }, { x: 1500, y: 3350, a: 0.2 }];
-
-// ---------- beacons & shards (the quest) ----------
-const BEACONS = [
-  { id: 'pine', name: 'Pinewood Beacon', x: 750, y: 720, lit: false },
-  { id: 'lake', name: 'Lake Miren Beacon', x: 2180, y: 2280, lit: false },
-  { id: 'frost', name: 'Frostpeak Beacon', x: 4400, y: 620, lit: false },
-  { id: 'desert', name: 'Sunscar Beacon', x: 4400, y: 2920, lit: false },
-  { id: 'ruins', name: 'Ember Ruins Beacon', x: 3550, y: 1560, lit: false },
+const HOUSE_TABLE = [
+  // x, y, w, h, wall, roof, sign
+  [760, 2480, 150, 120, '#f3e2c2', '#b5523c', 'Bakery'],
+  [1140, 2480, 150, 120, '#e8d8f0', '#6b4a8a', 'Inn'],
+  [740, 2840, 140, 115, '#d9ecd2', '#4a7a4f', 'Herbalist'],
+  [1160, 2840, 140, 115, '#f6dfae', '#a86a2c', 'Smithy'],
+  [950, 2320, 170, 130, '#f9ecd4', '#8a3b34', 'Elder’s Hall'],
+  [560, 2650, 120, 100, '#e2ecf6', '#3f6186', ''],
+  [1340, 2650, 120, 100, '#f6e3e3', '#96505e', ''],
+  [4250, 2900, 130, 105, '#f2ddba', '#c07a3a', 'Oasis Tent'],
+  [4580, 3180, 130, 105, '#eed9c0', '#a85f36', ''],
+  [4250, 620, 135, 110, '#eef3f8', '#5a7290', 'Frost Cabin'],
+  [4580, 880, 135, 110, '#e6eef6', '#47617e', ''],
+  [2650, 2820, 140, 110, '#dcefe8', '#2f7a6e', 'Fisher’s Hut'],
 ];
-for (const b of BEACONS) solids.push({ x: b.x, y: b.y, r: 34 });
-const SHARD_SPOTS = [
+for (const [x, y, w, h, wall, roof, sign] of HOUSE_TABLE) {
+  addStructure('house', x, y, w, h, { wall, roof, sign });
+  blockers.push({ x, y, r: Math.max(w, h) * 0.42 });
+}
+addStructure('fountain', 950, 2650, 150, 150);
+blockers.push({ x: 950, y: 2650, r: 62 });
+addStructure('windmill', 1450, 2250, 130, 190);
+blockers.push({ x: 1450, y: 2250, r: 48 });
+for (let i = 0; i < 5; i++) addStructure('stall', 800 + i * 78, 2765, 64, 54, { tint: i / 5 });
+for (let i = 0; i < 4; i++) addStructure('boat', 1380 + i * 130, 3480 + (i % 2) * 70, 96, 44, { tint: i / 4 });
+addStructure('castle', 2650, 560, 430, 300);
+blockers.push({ x: 2650, y: 560, r: 175 });
+addStructure('dawnGate', 2650, 820, 190, 150);
+addStructure('ruin', 3550, 1700, 260, 190);
+blockers.push({ x: 3550, y: 1700, r: 90 });
+addStructure('lighthouse', 1280, 3520, 90, 210);
+blockers.push({ x: 1280, y: 3520, r: 40 });
+addStructure('summit', 4620, 420, 420, 330);
+addStructure('dune', 4750, 2700, 380, 200);
+addStructure('dune', 4050, 3450, 340, 180);
+
+// The quest objects: five beacon towers and a dozen shard hiding places
+// (six are needed; the rest reward explorers who roam off the road).
+const beaconTowers = [
+  { key: 'pine', label: 'Pinewood Beacon', x: 750, y: 720, lit: false },
+  { key: 'lake', label: 'Lake Miren Beacon', x: 2180, y: 2280, lit: false },
+  { key: 'frost', label: 'Frostpeak Beacon', x: 4400, y: 620, lit: false },
+  { key: 'desert', label: 'Sunscar Beacon', x: 4400, y: 2920, lit: false },
+  { key: 'ruins', label: 'Ember Ruins Beacon', x: 3550, y: 1560, lit: false },
+];
+for (const tower of beaconTowers) blockers.push({ x: tower.x, y: tower.y, r: 34 });
+const SHARD_HIDING_PLACES = [
   [820, 1080], [1250, 1750], [1750, 900], [2300, 1550], [3050, 1050], [3700, 800],
   [4150, 1500], [4600, 1900], [3950, 3350], [3200, 3050], [2050, 3000], [1350, 3150],
 ];
-const shards = SHARD_SPOTS.map(([x, y], i) => ({ x, y, id: i, taken: false, bob: rng() * 6.28 }));
+const shardPickups = SHARD_HIDING_PLACES.map(([x, y], id) => ({ id, x, y, taken: false, phase: dice() * TAU }));
 
-// ---------- people of the vale ----------
-const NPCS = [
-  { name: 'Elder Mira', role: 'Village Elder', x: 950, y: 2560, color: '#8a4a9e', hat: '#5e3370', lines: ['The five beacons have gone dark, and the Dawn Gate sleeps.', 'Gather 6 lantern shards from the wilds — they hum near old stones.', 'Then light every beacon and wake the Gate at Castle Dawnspire.'] },
-  { name: 'Bram', role: 'Blacksmith', x: 1120, y: 2760, color: '#b5523c', hat: '#6e3524', lines: ['A sharp sword and a full belly. That is the whole secret.', 'Skeletons haunt the ruins. Swing with SPACE, mind your stamina.'] },
-  { name: 'Pippa', role: 'Baker', x: 800, y: 2580, color: '#e08a3c', hat: '#fff3d6', lines: ['Fresh ember buns! Take one, hero — on the house.', 'The road east runs past Lake Miren. Mind the slimes at dusk.'] },
-  { name: 'Fenwick', role: 'Fisher', x: 2650, y: 2740, color: '#2f7a6e', hat: '#d9c27a', lines: ['Lake Miren mirrors the sky so well, fish get dizzy.', 'A shard glints on the west shore. I saw it at dawn.'] },
-  { name: 'Sylva', role: 'Pinewood Ranger', x: 820, y: 900, color: '#3f7a44', hat: '#2c5530', lines: ['Wolves den north of Pinewood. They respect a swung sword.', 'Press F and your horse Bramble will come at a gallop.'] },
-  { name: 'Captain Rook', role: 'Castle Guard', x: 2520, y: 830, color: '#3f6186', hat: '#c8ccd4', lines: ['The Dawn Gate opens only for a vale lit end to end.', 'Five beacons, traveler. Then come back to me.'] },
-  { name: 'Zahra', role: 'Desert Trader', x: 4320, y: 3000, color: '#c07a3a', hat: '#f2ddba', lines: ['Sunscar sand remembers every footstep. Yours too, soon.', 'Cactus fruit restores the heart. The desert provides.'] },
-  { name: 'Old Tam', role: 'Frostpeak Hermit', x: 4330, y: 700, color: '#7a8aa0', hat: '#eef3f8', lines: ['Cold keeps the mind honest. Tea keeps it warm.', 'The Frostpeak beacon froze first. Light it last, if you like.'] },
-  { name: 'Marlo', role: 'Harbor Master', x: 1500, y: 3280, color: '#96505e', hat: '#3a3f4a', lines: ['Lantern Harbor: every boat home by lantern-light.', 'Follow the coast road east and you will reach the Sunscar.'] },
-  { name: 'Juniper', role: 'Wandering Bard', x: 2050, y: 2380, color: '#4a9e8a', hat: '#e8b64c', lines: ['I am writing the Ballad of the Lantern Road. Verse one: you.', 'Press M for the map — every bard should know the way.'] },
+// Villagers: [name, role, x, y, coat, hat, conversation]. Each conversation
+// gains a live final page in villagerPages() that reacts to quest and sky.
+const VILLAGER_TABLE = [
+  ['Elder Mira', 'Village Elder', 950, 2560, '#8a4a9e', '#5e3370', [
+    'Five beacons have gone cold, Lanternkeeper, and the Dawn Gate will not wake for a dark vale.',
+    'Lantern shards lie scattered in the wilds. Bring me six — they ring softly near old stones.',
+    'Spend one shard at each beacon. When all five burn, Castle Dawnspire will know your name.']],
+  ['Bram', 'Blacksmith', 1120, 2760, '#b5523c', '#6e3524', [
+    'Good steel, full belly, dry boots. That is the whole of my philosophy.',
+    'Skeletons nest in the Old Ember Ruins. Swing wide, and watch your stamina bar.']],
+  ['Pippa', 'Baker', 800, 2580, '#e08a3c', '#fff3d6', [
+    'Ember buns, still warm! Heroes eat free — that is village law, probably.',
+    'The east road hugs Lake Miren. Slimes come out to admire the sunset, so mind dusk.']],
+  ['Fenwick', 'Fisher', 2650, 2740, '#2f7a6e', '#d9c27a', [
+    'Lake Miren is so clear the fish check their reflections before breakfast.',
+    'Something gold glints on the west shore at dawn. A shard, if my eyes still serve.']],
+  ['Sylva', 'Pinewood Ranger', 820, 900, '#3f7a44', '#2c5530', [
+    'Wolves den deep in the Pinewood. They respect anyone who swings back.',
+    'Whistle with F and Bramble will find you, wherever you have wandered.']],
+  ['Captain Rook', 'Castle Guard', 2520, 830, '#3f6186', '#c8ccd4', [
+    'I guard a gate that opens for exactly one thing: a vale lit from end to end.',
+    'Five beacons, traveler. Light them, then come and knock like you mean it.']],
+  ['Zahra', 'Desert Trader', 4320, 3000, '#c07a3a', '#f2ddba', [
+    'The Sunscar keeps every footprint ever made. Yours will look fine beside them.',
+    'Scorpions bury themselves by day. Walk the lantern road and keep your sword loose.']],
+  ['Old Tam', 'Frostpeak Hermit', 4330, 700, '#7a8aa0', '#eef3f8', [
+    'Cold air, honest thoughts. Tea fixes whichever of those troubles you.',
+    'The Frostpeak beacon froze first, the year the river learned to whisper.']],
+  ['Marlo', 'Harbor Master', 1500, 3280, '#96505e', '#3a3f4a', [
+    'Every boat in Lantern Harbor comes home by lantern-light. That is the rule.',
+    'Coast road east reaches the Sunscar. Coast road west reaches supper. Choose wisely.']],
+  ['Juniper', 'Wandering Bard', 2050, 2380, '#4a9e8a', '#e8b64c', [
+    'I am composing the Ballad of the Lantern Road. Verse one is you arriving.',
+    'Press M and study the map — a hero with a route is halfway to a chorus.']],
 ];
-for (const n of NPCS) { n.homeX = n.x; n.homeY = n.y; n.wanderT = rng() * 4; n.dir = 1; n.talked = false; }
+const villagers = VILLAGER_TABLE.map(([name, role, x, y, coat, hat, lines]) => ({
+  name, role, x, y, coat, hat, lines,
+  homeX: x, homeY: y, strollTimer: dice() * 4, strollX: x, strollY: y,
+  facing: 1, greeted: false,
+}));
 
-// ---------- creatures ----------
-const enemies = [];
-function spawnEnemy(kind, x, y) {
-  const base = { slime: { hp: 3, spd: 62, dmg: 1, xp: 8, color: '#57c785' }, wolf: { hp: 5, spd: 118, dmg: 1, xp: 14, color: '#7a8296' }, skeleton: { hp: 7, spd: 84, dmg: 2, xp: 22, color: '#e8e4d8' }, scorpion: { hp: 5, spd: 96, dmg: 1, xp: 16, color: '#c98a3a' } }[kind];
-  enemies.push({ kind, x, y, homeX: x, homeY: y, ...base, maxHp: base.hp, vx: 0, vy: 0, hitT: 0, wanderT: rng() * 3, dead: false, respawnT: 0 });
-}
-for (let i = 0; i < 10; i++) spawnEnemy('slime', rand(1600, 3400), rand(2050, 2900));
-for (let i = 0; i < 8; i++) spawnEnemy('wolf', rand(350, 1350), rand(350, 1350));
-for (let i = 0; i < 8; i++) spawnEnemy('skeleton', rand(3250, 3900), rand(1400, 2000));
-for (let i = 0; i < 7; i++) spawnEnemy('scorpion', rand(3950, 4900), rand(2550, 3500));
-for (let i = 0; i < 5; i++) spawnEnemy('wolf', rand(4050, 4850), rand(350, 1150));
-const critters = [];
-for (let i = 0; i < 26; i++) critters.push({ kind: pick(['rabbit', 'deer', 'fox', 'bird']), x: rand(200, WORLD.w - 200), y: rand(200, WORLD.h - 200), t: rng() * 9, dir: rng() * 6.28 });
-const drops = []; // {x,y,kind:'coin'|'heart',t}
-
-// ---------- player & game state ----------
-const player = {
-  x: 950, y: 2720, vx: 0, vy: 0, dir: 1, face: -Math.PI / 2, walkT: 0,
-  hp: 10, maxHp: 10, stamina: 100, xp: 0, level: 1, coins: 0,
-  shards: 0, swingT: 0, hurtT: 0, mounted: false, swimming: false,
+// Foes by habitat: slimes by the lake, wolves in the pines and snow,
+// skeletons in the ruins, scorpions in the dunes.
+const FOE_TYPES = {
+  slime: { health: 3, pace: 62, bite: 1, reward: 8, colour: '#57c785' },
+  wolf: { health: 5, pace: 118, bite: 1, reward: 14, colour: '#7a8296' },
+  skeleton: { health: 7, pace: 84, bite: 2, reward: 22, colour: '#e8e4d8' },
+  scorpion: { health: 5, pace: 96, bite: 1, reward: 16, colour: '#c98a3a' },
 };
-const horse = { x: 1090, y: 2610, dir: 1, gallopT: 0, coming: false };
-const game = {
-  time: 0.32,            // day fraction: 0.25 dawn, 0.5 noon, 0.75 dusk, 0/1 midnight
-  weather: 'clear', weatherT: 50,
-  quest: 0,              // 0 talk to Mira, 1 gather shards, 2 light beacons, 3 wake the Gate, 4 won
-  dialogue: null, toast: null, toastT: 0, mapOpen: false, paused: false, won: false,
-  muted: false, startedAt: performance.now(), kills: 0, discovered: new Set(['village']),
-  banner: 'Emberfall Vale', bannerSub: 'Talk to Elder Mira by the fountain — WASD to move, E to talk', bannerT: 6,
+const foes = [];
+function settleFoe(kind, x, y) {
+  const type = FOE_TYPES[kind];
+  foes.push({
+    kind, x, y, homeX: x, homeY: y,
+    health: type.health, maxHealth: type.health, pace: type.pace,
+    bite: type.bite, reward: type.reward, colour: type.colour,
+    vx: 0, vy: 0, flinch: 0, roamTimer: dice() * 3, roamAngle: dice() * TAU,
+    down: false, reviveTimer: 0,
+  });
+}
+for (let i = 0; i < 10; i++) settleFoe('slime', between(1600, 3400), between(2050, 2900));
+for (let i = 0; i < 8; i++) settleFoe('wolf', between(350, 1350), between(350, 1350));
+for (let i = 0; i < 8; i++) settleFoe('skeleton', between(3250, 3900), between(1400, 2000));
+for (let i = 0; i < 7; i++) settleFoe('scorpion', between(3950, 4900), between(2550, 3500));
+for (let i = 0; i < 5; i++) settleFoe('wolf', between(4050, 4850), between(350, 1150));
+
+const wildlife = [];
+for (let i = 0; i < 26; i++) {
+  wildlife.push({
+    kind: choose(['rabbit', 'deer', 'fox', 'bird']),
+    x: between(200, VALE.width - 200), y: between(200, VALE.height - 200),
+    timer: dice() * 9, heading: dice() * TAU,
+  });
+}
+const lootDrops = []; // {x, y, kind: 'coin' | 'heart', age}
+
+// The hero, the horse, and the run's shared state.
+const hero = {
+  x: 950, y: 2720, vx: 0, vy: 0, facing: 1, aim: -Math.PI / 2, stride: 0,
+  health: 10, maxHealth: 10, stamina: 100, xp: 0, level: 1, coins: 0,
+  shards: 0, swingTimer: 0, hurtTimer: 0, riding: false, swimming: false,
 };
-const particles = [], floaters = [];
-function toast(text) { game.toast = text; game.toastT = 4.2; statusEl.textContent = text; }
-function floater(x, y, text, color = '#ffe9a8') { floaters.push({ x, y, text, color, t: 0 }); }
-function burst(x, y, color, n = 16, spd = 130) {
-  for (let i = 0; i < n; i++) { const a = rng() * 6.28, v = rand(spd * 0.3, spd); particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 40, t: 0, life: rand(0.4, 0.95), color, r: rand(2, 5) }); }
+const steed = { x: 1090, y: 2610, facing: 1, gallop: 0, answering: false };
+const run = {
+  clock: 0.32,               // day fraction: 0.25 dawn, 0.5 noon, 0.75 dusk
+  sky: 'clear', skyTimer: 50,
+  quest: 0,                  // 0 meet Mira, 1 shards, 2 beacons, 3 gate, 4 won
+  dialogue: null, toast: null, toastTimer: 0,
+  mapOpen: false, paused: false, helpOpen: false, won: false, muted: false,
+  startedAt: performance.now(), foesFelled: 0,
+  discovered: new Set(['village']),
+  banner: 'Emberfall Vale',
+  bannerSub: 'Talk to Elder Mira by the fountain — WASD to move, E to talk',
+  bannerTimer: 6,
+};
+const sparks = [];
+const risingText = [];
+function announce(text) {
+  run.toast = text;
+  run.toastTimer = 4.2;
+  liveRegion.textContent = text;
+}
+function floatText(x, y, text, colour = '#ffe9a8') {
+  risingText.push({ x, y, text, colour, age: 0 });
+}
+function spraySparks(x, y, colour, count = 16, speed = 130) {
+  for (let i = 0; i < count; i++) {
+    const angle = dice() * TAU;
+    const velocity = between(speed * 0.3, speed);
+    sparks.push({
+      x, y, vx: Math.cos(angle) * velocity, vy: Math.sin(angle) * velocity - 40,
+      age: 0, life: between(0.4, 0.95), colour, radius: between(2, 5), dusty: false,
+    });
+  }
+}
+function kickDust(x, y, count = 2) {
+  for (let i = 0; i < count; i++) {
+    sparks.push({
+      x: x + between(-14, 14), y: y + between(-4, 6),
+      vx: between(-36, 36), vy: between(-34, -8),
+      age: 0, life: between(0.35, 0.7), colour: 'rgba(216,196,158,0.55)',
+      radius: between(3, 7), dusty: true,
+    });
+  }
 }
 
-// ---------- audio: everything synthesised ----------
-let AC = null, musicT = 0, noteIdx = 0;
-function audio() { if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch { AC = null; } } if (AC && AC.state === 'suspended') AC.resume(); return AC; }
-function tone(freq, dur = 0.16, type = 'sine', vol = 0.12, slide = 0) {
-  if (game.muted || !audio()) return;
-  const t = AC.currentTime, o = AC.createOscillator(), g = AC.createGain();
-  o.type = type; o.frequency.setValueAtTime(freq, t);
-  if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(40, freq + slide), t + dur);
-  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-  o.connect(g).connect(AC.destination); o.start(t); o.stop(t + dur + 0.02);
-}
-const sfx = {
-  pickup: () => { tone(880, 0.12, 'sine', 0.12); setTimeout(() => tone(1318, 0.18, 'sine', 0.1), 70); },
-  coin: () => tone(1568, 0.09, 'square', 0.05),
-  swing: () => tone(420, 0.11, 'sawtooth', 0.045, -260),
-  hit: () => tone(160, 0.13, 'square', 0.09, -70),
-  hurt: () => tone(220, 0.2, 'sawtooth', 0.1, -110),
-  quest: () => [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => tone(f, 0.24, 'triangle', 0.12), i * 110)),
-  beacon: () => [392, 587, 784, 1175].forEach((f, i) => setTimeout(() => tone(f, 0.4, 'sine', 0.13), i * 140)),
-  neigh: () => tone(740, 0.28, 'sawtooth', 0.06, -320),
-  splash: () => tone(300, 0.14, 'sine', 0.05, -140),
-};
-const MELODY = [392, 440, 523, 587, 659, 587, 523, 440, 392, 330, 392, 440, 494, 440, 392, 0];
+// ============================== 3. sound ===================================
 
-// ---------- input ----------
-const keys = new Set();
-let mouse = { x: VW / 2, y: VH / 2, down: false };
-window.addEventListener('keydown', (e) => {
-  const k = e.key.toLowerCase();
-  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
-  if (!keys.has(k)) handlePress(k);
-  keys.add(k); audio();
+let audioCtx = null;
+let melodyTimer = 0;
+let melodyStep = 0;
+function wakeAudio() {
+  if (!audioCtx) {
+    try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+    catch { audioCtx = null; }
+  }
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+function playTone(freq, seconds = 0.16, wave = 'sine', volume = 0.12, bend = 0) {
+  if (run.muted || !wakeAudio()) return;
+  const start = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = wave;
+  osc.frequency.setValueAtTime(freq, start);
+  if (bend) osc.frequency.exponentialRampToValueAtTime(Math.max(40, freq + bend), start + seconds);
+  gain.gain.setValueAtTime(volume, start);
+  gain.gain.exponentialRampToValueAtTime(0.0001, start + seconds);
+  osc.connect(gain).connect(audioCtx.destination);
+  osc.start(start);
+  osc.stop(start + seconds + 0.02);
+}
+function arpeggio(notes, gapMs, seconds, wave, volume) {
+  notes.forEach((freq, i) => setTimeout(() => playTone(freq, seconds, wave, volume), i * gapMs));
+}
+const cues = {
+  shard: () => { playTone(880, 0.12); setTimeout(() => playTone(1318, 0.18, 'sine', 0.1), 70); },
+  coin: () => playTone(1568, 0.09, 'square', 0.05),
+  blade: () => playTone(420, 0.11, 'sawtooth', 0.045, -260),
+  strike: () => playTone(160, 0.13, 'square', 0.09, -70),
+  wounded: () => playTone(220, 0.2, 'sawtooth', 0.1, -110),
+  milestone: () => arpeggio([523, 659, 784, 1046], 110, 0.24, 'triangle', 0.12),
+  beaconLit: () => arpeggio([392, 587, 784, 1175], 140, 0.4, 'sine', 0.13),
+  whinny: () => playTone(740, 0.28, 'sawtooth', 0.06, -320),
+  splash: () => playTone(300, 0.14, 'sine', 0.05, -140),
+  page: () => playTone(660, 0.09, 'triangle', 0.075),
+};
+// A slow pentatonic loop that drifts under the whole journey.
+const LANTERN_MELODY = [330, 392, 440, 523, 440, 392, 330, 294, 330, 392, 587, 523, 440, 392, 330, 0];
+
+// ========================= 4. input and quest ==============================
+
+const heldKeys = new Set();
+const pointer = { x: view.w / 2, y: view.h / 2 };
+let thumbStick = null; // touch: left half steers, right half interacts
+
+window.addEventListener('keydown', (event) => {
+  const key = event.key.toLowerCase();
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' ', 'tab'].includes(key)) event.preventDefault();
+  if (!heldKeys.has(key)) pressKey(key);
+  heldKeys.add(key);
+  wakeAudio();
 });
-window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
-canvas.addEventListener('mousemove', (e) => { mouse.x = e.clientX; mouse.y = e.clientY; });
-canvas.addEventListener('mousedown', (e) => { mouse.down = true; audio(); if (!game.mapOpen && !game.dialogue) swing(); });
-window.addEventListener('mouseup', () => { mouse.down = false; });
-// Touch: left half is a virtual stick, right side buttons are drawn on the HUD.
-let touchStick = null;
-canvas.addEventListener('touchstart', (e) => { audio(); const t = e.changedTouches[0]; if (t.clientX < VW * 0.5) touchStick = { id: t.identifier, ox: t.clientX, oy: t.clientY, dx: 0, dy: 0 }; else handlePress('e'); }, { passive: true });
-canvas.addEventListener('touchmove', (e) => { for (const t of e.changedTouches) if (touchStick && t.identifier === touchStick.id) { touchStick.dx = clamp((t.clientX - touchStick.ox) / 46, -1, 1); touchStick.dy = clamp((t.clientY - touchStick.oy) / 46, -1, 1); } }, { passive: true });
-canvas.addEventListener('touchend', (e) => { for (const t of e.changedTouches) if (touchStick && t.identifier === touchStick.id) touchStick = null; }, { passive: true });
-
-function handlePress(k) {
-  if (k === 'm' || k === 'tab') { game.mapOpen = !game.mapOpen; return; }
-  if (k === 'p' || k === 'escape') { if (game.mapOpen) game.mapOpen = false; else if (game.dialogue) game.dialogue = null; else game.paused = !game.paused; return; }
-  if (k === 'n') { game.muted = !game.muted; toast(game.muted ? 'Sound off (N)' : 'Sound on (N)'); return; }
-  if (game.paused || game.won) { if (k === 'r') location.reload(); return; }
-  if (k === 'e' || k === 'enter') interact();
-  if (k === ' ') swing();
-  if (k === 'f') toggleHorse();
-  if (k === 'r' && game.won) location.reload();
-}
-
-// ---------- quest logic ----------
-function objective() {
-  if (game.quest === 0) return { text: 'Talk to Elder Mira by the fountain', target: NPCS[0] };
-  if (game.quest === 1) {
-    const left = shards.filter((s) => !s.taken).sort((a, b) => dist(player, a) - dist(player, b))[0];
-    return { text: `Gather lantern shards — ${player.shards} / 6`, target: left };
+window.addEventListener('keyup', (event) => heldKeys.delete(event.key.toLowerCase()));
+surface.addEventListener('mousemove', (event) => { pointer.x = event.clientX; pointer.y = event.clientY; });
+surface.addEventListener('mousedown', () => {
+  wakeAudio();
+  if (!run.mapOpen && !run.dialogue && !run.paused && !run.helpOpen) swingBlade();
+});
+surface.addEventListener('touchstart', (event) => {
+  wakeAudio();
+  const touch = event.changedTouches[0];
+  if (touch.clientX < view.w * 0.5) {
+    thumbStick = { id: touch.identifier, originX: touch.clientX, originY: touch.clientY, dx: 0, dy: 0 };
+  } else {
+    pressKey('e');
   }
-  if (game.quest === 2) {
-    const left = BEACONS.filter((b) => !b.lit).sort((a, b) => dist(player, a) - dist(player, b))[0];
-    return { text: `Light the five beacons — ${BEACONS.filter((b) => b.lit).length} / 5`, target: left };
+}, { passive: true });
+surface.addEventListener('touchmove', (event) => {
+  for (const touch of event.changedTouches) {
+    if (thumbStick && touch.identifier === thumbStick.id) {
+      thumbStick.dx = clampNum((touch.clientX - thumbStick.originX) / 46, -1, 1);
+      thumbStick.dy = clampNum((touch.clientY - thumbStick.originY) / 46, -1, 1);
+    }
   }
-  if (game.quest === 3) return { text: 'Wake the Dawn Gate at Castle Dawnspire', target: { x: 2650, y: 820 } };
-  return { text: 'The vale is lit. Roam free, Lanternkeeper.', target: null };
+}, { passive: true });
+surface.addEventListener('touchend', (event) => {
+  for (const touch of event.changedTouches) {
+    if (thumbStick && touch.identifier === thumbStick.id) thumbStick = null;
+  }
+}, { passive: true });
+
+function pressKey(key) {
+  if (key === 'm' || key === 'tab') { run.mapOpen = !run.mapOpen; run.helpOpen = false; return; }
+  if (key === 'h') { run.helpOpen = !run.helpOpen; return; }
+  if (key === 'p' || key === 'escape') {
+    if (run.mapOpen) run.mapOpen = false;
+    else if (run.helpOpen) run.helpOpen = false;
+    else if (run.dialogue) run.dialogue = null;
+    else run.paused = !run.paused;
+    return;
+  }
+  if (key === 'n') {
+    run.muted = !run.muted;
+    announce(run.muted ? 'Sound off (N)' : 'Sound on (N)');
+    return;
+  }
+  if (run.paused || run.helpOpen) { if (key === 'r') location.reload(); return; }
+  if (run.won && key === 'r') { location.reload(); return; }
+  if (key === 'e' || key === 'enter') usePrompt();
+  if (key === ' ') swingBlade();
+  if (key === 'f') callOrMountSteed();
 }
-function gainXp(n) {
-  player.xp += n;
-  const need = player.level * 60;
-  if (player.xp >= need) { player.xp -= need; player.level++; player.maxHp += 2; player.hp = player.maxHp; burst(player.x, player.y - 20, '#ffe9a8', 30, 170); floater(player.x, player.y - 56, `LEVEL ${player.level}!`, '#ffe9a8'); sfx.quest(); }
+
+// The current objective, its target, and how the tracker should describe it.
+function currentGoal() {
+  if (run.quest === 0) {
+    return { headline: 'Talk to Elder Mira by the fountain', target: villagers[0], targetName: 'Elder Mira' };
+  }
+  if (run.quest === 1) {
+    const nearest = shardPickups.filter((s) => !s.taken).sort((a, b) => gap(hero, a) - gap(hero, b))[0];
+    return { headline: `Gather lantern shards — ${hero.shards} / 6`, target: nearest, targetName: 'nearest shard' };
+  }
+  if (run.quest === 2) {
+    const nearest = beaconTowers.filter((b) => !b.lit).sort((a, b) => gap(hero, a) - gap(hero, b))[0];
+    const lit = beaconTowers.filter((b) => b.lit).length;
+    return { headline: `Light the five beacons — ${lit} / 5`, target: nearest, targetName: nearest ? nearest.label : '' };
+  }
+  if (run.quest === 3) {
+    return { headline: 'Wake the Dawn Gate at Castle Dawnspire', target: { x: 2650, y: 820 }, targetName: 'Dawn Gate' };
+  }
+  return { headline: 'The vale is lit. Roam free, Lanternkeeper.', target: null, targetName: '' };
 }
-function nearestInteract() {
-  let best = null, bestD = 92;
-  for (const n of NPCS) { const d = dist(player, n); if (d < bestD) { bestD = d; best = { kind: 'npc', npc: n, label: `E — Talk to ${n.name}` }; } }
-  for (const b of BEACONS) { const d = dist(player, b); if (d < 105 && d < bestD + 20) { best = { kind: 'beacon', beacon: b, label: b.lit ? `${b.name} — lit ✦` : `E — Light the ${b.name}` }; bestD = d; } }
-  const gateD = Math.hypot(player.x - 2650, player.y - 820);
-  if (gateD < 130) best = { kind: 'gate', label: game.quest >= 3 ? 'E — Wake the Dawn Gate' : 'The Dawn Gate sleeps — light all five beacons' };
+// Rows for the quest tracker panel: done / active / still to come.
+function questChecklist() {
+  const lit = beaconTowers.filter((b) => b.lit).length;
+  return [
+    { label: 'Meet Elder Mira', state: run.quest > 0 ? 'done' : 'active' },
+    { label: `Gather shards ${Math.min(hero.shards + lit, 6)}/6`, state: run.quest > 1 ? 'done' : run.quest === 1 ? 'active' : 'todo' },
+    { label: `Light beacons ${lit}/5`, state: run.quest > 2 ? 'done' : run.quest === 2 ? 'active' : 'todo' },
+    { label: 'Wake the Dawn Gate', state: run.quest > 3 ? 'done' : run.quest === 3 ? 'active' : 'todo' },
+  ];
+}
+const metresTo = (target) => Math.round(gap(hero, target) / 10);
+
+function awardXp(amount) {
+  hero.xp += amount;
+  const needed = hero.level * 60;
+  if (hero.xp < needed) return;
+  hero.xp -= needed;
+  hero.level++;
+  hero.maxHealth += 2;
+  hero.health = hero.maxHealth;
+  spraySparks(hero.x, hero.y - 20, '#ffe9a8', 30, 170);
+  floatText(hero.x, hero.y - 56, `LEVEL ${hero.level}!`);
+  cues.milestone();
+}
+
+// What the E key would do right now, if anything.
+function findPrompt() {
+  let best = null;
+  let bestGap = 92;
+  for (const villager of villagers) {
+    const d = gap(hero, villager);
+    if (d < bestGap) { bestGap = d; best = { kind: 'villager', who: villager, label: `E — Talk to ${villager.name}` }; }
+  }
+  for (const tower of beaconTowers) {
+    const d = gap(hero, tower);
+    if (d < 105 && d < bestGap + 20) {
+      best = { kind: 'beacon', tower, label: tower.lit ? `${tower.label} — lit ✦` : `E — Light the ${tower.label}` };
+      bestGap = d;
+    }
+  }
+  if (Math.hypot(hero.x - 2650, hero.y - 820) < 130) {
+    best = { kind: 'gate', label: run.quest >= 3 ? 'E — Wake the Dawn Gate' : 'The Dawn Gate sleeps — light all five beacons' };
+  }
   return best;
 }
-function interact() {
-  if (game.dialogue) { advanceDialogue(); return; }
-  const it = nearestInteract();
-  if (!it) return;
-  if (it.kind === 'npc') {
-    const n = it.npc;
-    game.dialogue = { npc: n, page: 0 };
-    if (!n.talked) { n.talked = true; gainXp(10); if (n.name === 'Pippa') { player.hp = Math.min(player.maxHp, player.hp + 4); floater(player.x, player.y - 48, '+4 ♥ ember bun', '#ffb3c8'); } }
-    if (n.name === 'Elder Mira' && game.quest === 0) { game.quest = 1; sfx.quest(); toast('Quest: gather 6 lantern shards — follow the golden route on your map (M)'); }
-    tone(660, 0.1, 'triangle', 0.08);
-  } else if (it.kind === 'beacon') {
-    const b = it.beacon;
-    if (b.lit) { toast(`${b.name} burns bright over the vale.`); return; }
-    if (game.quest < 1 || player.shards < 1) { toast('The beacon needs a lantern shard to catch. Find shards in the wilds.'); return; }
-    if (game.quest === 1 && player.shards < 6) { toast(`Elder Mira asked for 6 shards first — you carry ${player.shards}.`); return; }
-    b.lit = true; player.shards--; sfx.beacon(); burst(b.x, b.y - 90, '#ffd97a', 60, 220);
-    gainXp(40);
-    const lit = BEACONS.filter((x) => x.lit).length;
-    if (game.quest === 1) game.quest = 2;
-    if (lit === 5) { game.quest = 3; toast('All five beacons burn! The Dawn Gate stirs at Castle Dawnspire.'); sfx.quest(); }
-    else toast(`${b.name} lit — ${lit} / 5 beacons. ${player.shards} shards left.`);
-  } else if (it.kind === 'gate') {
-    if (game.quest === 3) winGame();
-    else toast('The Dawn Gate sleeps. Five lit beacons will wake it.');
+// A villager's pages: their written lines plus one live page that reacts
+// to the quest stage, the weather, or the hour.
+function villagerPages(who) {
+  const pages = [...who.lines];
+  const lit = beaconTowers.filter((b) => b.lit).length;
+  if (run.quest === 4) pages.push('Look at that sky. You did that, Lanternkeeper. We all saw it.');
+  else if (run.quest === 3) pages.push('All five beacons burn — the whole vale can see them. The Gate is waiting for you.');
+  else if (run.quest === 2) pages.push(`${lit} of five beacons lit. The nights already feel shorter, do they not?`);
+  else if (run.quest === 1) pages.push(`Shards carried: ${hero.shards} of six. The map (M) marks the rest in gold.`);
+  else if (run.sky === 'rain') pages.push('Rain like this makes the lantern road shine. Mind the river banks.');
+  else if (run.clock > 0.8 || run.clock < 0.18) pages.push('Night in the vale is beautiful and a little bitey. Stay near the lanterns.');
+  return pages;
+}
+function usePrompt() {
+  if (run.dialogue) { turnDialoguePage(); return; }
+  const prompt = findPrompt();
+  if (!prompt) return;
+  if (prompt.kind === 'villager') {
+    const who = prompt.who;
+    run.dialogue = { who, pages: villagerPages(who), page: 0 };
+    if (!who.greeted) {
+      who.greeted = true;
+      awardXp(10);
+      if (who.name === 'Pippa') {
+        hero.health = Math.min(hero.maxHealth, hero.health + 4);
+        floatText(hero.x, hero.y - 48, '+4 ♥ ember bun', '#ffb3c8');
+      }
+    }
+    if (who.name === 'Elder Mira' && run.quest === 0) {
+      run.quest = 1;
+      cues.milestone();
+      announce('Quest: gather 6 lantern shards — the golden route leads to the nearest');
+    }
+    cues.page();
+  } else if (prompt.kind === 'beacon') {
+    lightBeacon(prompt.tower);
+  } else if (prompt.kind === 'gate') {
+    if (run.quest === 3) wakeDawnGate();
+    else announce('The Dawn Gate sleeps. Five lit beacons will wake it.');
   }
 }
-function advanceDialogue() {
-  const d = game.dialogue;
-  d.page++;
-  if (d.page >= d.npc.lines.length) game.dialogue = null;
-  else tone(660, 0.08, 'triangle', 0.07);
+function lightBeacon(tower) {
+  if (tower.lit) { announce(`${tower.label} burns bright over the vale.`); return; }
+  if (run.quest < 1 || hero.shards < 1) {
+    announce('The beacon needs a lantern shard to catch. Find shards in the wilds.');
+    return;
+  }
+  if (run.quest === 1 && hero.shards < 6) {
+    announce(`Elder Mira asked for 6 shards first — you carry ${hero.shards}.`);
+    return;
+  }
+  tower.lit = true;
+  hero.shards--;
+  cues.beaconLit();
+  spraySparks(tower.x, tower.y - 90, '#ffd97a', 60, 220);
+  awardXp(40);
+  const lit = beaconTowers.filter((b) => b.lit).length;
+  if (run.quest === 1) run.quest = 2;
+  if (lit === 5) {
+    run.quest = 3;
+    announce('All five beacons burn! The Dawn Gate stirs at Castle Dawnspire.');
+    cues.milestone();
+  } else {
+    announce(`${tower.label} lit — ${lit} / 5 beacons. ${hero.shards} shards left.`);
+  }
 }
-function winGame() {
-  game.quest = 4; game.won = true; sfx.quest();
-  for (let i = 0; i < 5; i++) setTimeout(() => burst(2650 + rand(-160, 160), 760 + rand(-120, 40), pick(['#ffd97a', '#ff9ecb', '#8ad8ff', '#a8ffb0']), 50, 260), i * 220);
-  toast('The Dawn Gate wakes — Emberfall Vale is lit end to end!');
+function turnDialoguePage() {
+  run.dialogue.page++;
+  if (run.dialogue.page >= run.dialogue.pages.length) run.dialogue = null;
+  else cues.page();
 }
-function toggleHorse() {
-  if (player.mounted) { player.mounted = false; horse.x = player.x + 34; horse.y = player.y + 10; toast('You dismount. Bramble grazes nearby.'); return; }
-  if (dist(player, horse) < 90) { player.mounted = true; sfx.neigh(); toast('Mounted! SHIFT to gallop — cross the whole vale.'); }
-  else { horse.coming = true; sfx.neigh(); toast('You whistle — Bramble is coming!'); }
+function wakeDawnGate() {
+  run.quest = 4;
+  run.won = true;
+  cues.milestone();
+  const colours = ['#ffd97a', '#ff9ecb', '#8ad8ff', '#a8ffb0'];
+  for (let i = 0; i < 5; i++) {
+    setTimeout(() => spraySparks(2650 + between(-160, 160), 760 + between(-120, 40), choose(colours), 50, 260), i * 220);
+  }
+  announce('The Dawn Gate wakes — Emberfall Vale is lit end to end!');
 }
-function swing() {
-  if (player.swingT > 0 || player.stamina < 12) return;
-  player.swingT = 0.32; player.stamina -= 12; sfx.swing();
-  const reach = 96;
-  for (const e of enemies) {
-    if (e.dead) continue;
-    const d = dist(player, e);
-    if (d < reach) {
-      const ang = Math.atan2(e.y - player.y, e.x - player.x);
-      let diff = Math.abs(((ang - player.face + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
-      if (diff < 1.25 || d < 46) damageEnemy(e, 1 + Math.floor(player.level / 3));
+function callOrMountSteed() {
+  if (hero.riding) {
+    hero.riding = false;
+    steed.x = hero.x + 34;
+    steed.y = hero.y + 10;
+    announce('You dismount. Bramble grazes nearby.');
+    return;
+  }
+  if (gap(hero, steed) < 90) {
+    hero.riding = true;
+    cues.whinny();
+    announce('Mounted! SHIFT to gallop — cross the whole vale.');
+  } else {
+    steed.answering = true;
+    cues.whinny();
+    announce('You whistle — Bramble is coming!');
+  }
+}
+
+// Swordplay: a wide arc in the aim direction, stamina-gated.
+function swingBlade() {
+  if (hero.swingTimer > 0 || hero.stamina < 12) return;
+  hero.swingTimer = 0.32;
+  hero.stamina -= 12;
+  cues.blade();
+  for (const foe of foes) {
+    if (foe.down) continue;
+    const d = gap(hero, foe);
+    if (d >= 96) continue;
+    const angleTo = Math.atan2(foe.y - hero.y, foe.x - hero.x);
+    const offAim = Math.abs(((angleTo - hero.aim + Math.PI * 3) % TAU) - Math.PI);
+    if (offAim < 1.25 || d < 46) woundFoe(foe, 1 + Math.floor(hero.level / 3));
+  }
+}
+function woundFoe(foe, damage) {
+  foe.health -= damage;
+  foe.flinch = 0.22;
+  cues.strike();
+  const knock = Math.atan2(foe.y - hero.y, foe.x - hero.x);
+  foe.vx += Math.cos(knock) * 260;
+  foe.vy += Math.sin(knock) * 260;
+  spraySparks(foe.x, foe.y - 14, '#ffffff', 8, 120);
+  floatText(foe.x, foe.y - 44, `-${damage}`, '#ffd2d2');
+  if (foe.health > 0) return;
+  foe.down = true;
+  foe.reviveTimer = 45;
+  run.foesFelled++;
+  spraySparks(foe.x, foe.y - 10, foe.colour, 26, 170);
+  awardXp(foe.reward);
+  floatText(foe.x, foe.y - 58, `+${foe.reward} XP`, '#b8ffc8');
+  const coinCount = 1 + Math.floor(dice() * 3);
+  for (let i = 0; i < coinCount; i++) {
+    lootDrops.push({ x: foe.x + between(-26, 26), y: foe.y + between(-16, 16), kind: 'coin', age: 0 });
+  }
+  if (dice() < 0.35) lootDrops.push({ x: foe.x, y: foe.y + 8, kind: 'heart', age: 0 });
+}
+function woundHero(damage, fromX, fromY) {
+  if (hero.hurtTimer > 0) return;
+  hero.health -= damage;
+  hero.hurtTimer = 0.9;
+  cues.wounded();
+  const knock = Math.atan2(hero.y - fromY, hero.x - fromX);
+  hero.vx += Math.cos(knock) * 300;
+  hero.vy += Math.sin(knock) * 300;
+  spraySparks(hero.x, hero.y - 20, '#ff8a8a', 12, 140);
+  if (hero.health > 0) return;
+  // Defeat is gentle: wake by the fountain, quest progress kept.
+  hero.health = hero.maxHealth;
+  hero.x = 950;
+  hero.y = 2720;
+  hero.riding = false;
+  run.banner = 'You wake by the fountain';
+  run.bannerSub = 'Pippa left an ember bun. The Lantern Road still waits.';
+  run.bannerTimer = 4;
+  announce('You were carried back to Emberfall Village.');
+}
+
+// =========================== 5. simulation =================================
+
+const camera = { x: hero.x, y: hero.y };
+let screenShake = 0;
+
+function pushOutOfBlockers(body, radius) {
+  for (const blocker of blockers) {
+    const dx = body.x - blocker.x;
+    const dy = body.y - blocker.y;
+    const d = Math.hypot(dx, dy);
+    const min = radius + blocker.r;
+    if (d > 0.01 && d < min) {
+      body.x = blocker.x + (dx / d) * min;
+      body.y = blocker.y + (dy / d) * min;
+    }
+  }
+  body.x = clampNum(body.x, 46, VALE.width - 46);
+  body.y = clampNum(body.y, 46, VALE.height - 46);
+}
+
+function stepSkyAndTimers(dt) {
+  run.clock = (run.clock + dt / 300) % 1; // a full day every five minutes
+  run.skyTimer -= dt;
+  if (run.skyTimer <= 0) {
+    run.sky = choose(['clear', 'clear', 'clear', 'rain', 'mist', 'fireflies']);
+    run.skyTimer = between(45, 90);
+    if (run.sky === 'rain') announce('Rain sweeps over the vale…');
+  }
+  if (run.bannerTimer > 0) run.bannerTimer -= dt;
+  if (run.toastTimer > 0) run.toastTimer -= dt;
+  if (audioCtx && !run.muted) {
+    melodyTimer -= dt;
+    if (melodyTimer <= 0) {
+      melodyTimer = 0.42;
+      const note = LANTERN_MELODY[melodyStep++ % LANTERN_MELODY.length];
+      if (note) playTone(note, 0.5, 'triangle', 0.028);
     }
   }
 }
-function damageEnemy(e, dmg) {
-  e.hp -= dmg; e.hitT = 0.22; sfx.hit();
-  const a = Math.atan2(e.y - player.y, e.x - player.x);
-  e.vx += Math.cos(a) * 260; e.vy += Math.sin(a) * 260;
-  burst(e.x, e.y - 14, '#ffffff', 8, 120);
-  floater(e.x, e.y - 44, `-${dmg}`, '#ffd2d2');
-  if (e.hp <= 0) {
-    e.dead = true; e.respawnT = 45; game.kills++;
-    burst(e.x, e.y - 10, e.color, 26, 170); gainXp(e.xp);
-    floater(e.x, e.y - 58, `+${e.xp} XP`, '#b8ffc8');
-    const coins = 1 + Math.floor(rng() * 3);
-    for (let i = 0; i < coins; i++) drops.push({ x: e.x + rand(-26, 26), y: e.y + rand(-16, 16), kind: 'coin', t: 0 });
-    if (rng() < 0.35) drops.push({ x: e.x, y: e.y + 8, kind: 'heart', t: 0 });
-  }
-}
-function hurtPlayer(dmg, fromX, fromY) {
-  if (player.hurtT > 0) return;
-  player.hp -= dmg; player.hurtT = 0.9; sfx.hurt();
-  const a = Math.atan2(player.y - fromY, player.x - fromX);
-  player.vx += Math.cos(a) * 300; player.vy += Math.sin(a) * 300;
-  burst(player.x, player.y - 20, '#ff8a8a', 12, 140);
-  if (player.hp <= 0) {
-    player.hp = player.maxHp; player.x = 950; player.y = 2720; player.mounted = false;
-    game.banner = 'You wake by the fountain'; game.bannerSub = 'Pippa left an ember bun. The Lantern Road still waits.'; game.bannerT = 4;
-    toast('You were carried back to Emberfall Village.');
-  }
-}
 
-// ---------- simulation ----------
-let cam = { x: player.x, y: player.y }, shake = 0;
-function collide(o, r) {
-  for (const s of solids) {
-    const dx = o.x - s.x, dy = o.y - s.y, d = Math.hypot(dx, dy), min = r + s.r;
-    if (d > 0.01 && d < min) { o.x = s.x + (dx / d) * min; o.y = s.y + (dy / d) * min; }
+function stepHero(dt) {
+  let moveX = (heldKeys.has('d') || heldKeys.has('arrowright') ? 1 : 0)
+    - (heldKeys.has('a') || heldKeys.has('arrowleft') ? 1 : 0);
+  let moveY = (heldKeys.has('s') || heldKeys.has('arrowdown') ? 1 : 0)
+    - (heldKeys.has('w') || heldKeys.has('arrowup') ? 1 : 0);
+  if (thumbStick) { moveX += thumbStick.dx; moveY += thumbStick.dy; }
+  const moving = Math.hypot(moveX, moveY) > 0.12;
+  if (moving) {
+    const magnitude = Math.hypot(moveX, moveY);
+    moveX /= magnitude;
+    moveY /= magnitude;
+    hero.aim = Math.atan2(moveY, moveX);
+    if (moveX < -0.1) hero.facing = -1;
+    else if (moveX > 0.1) hero.facing = 1;
+  } else if (!run.mapOpen) {
+    // Standing still, the sword arm follows the mouse.
+    const worldPointerX = camera.x + (pointer.x - view.w / 2);
+    const worldPointerY = camera.y + (pointer.y - view.h / 2);
+    hero.aim = Math.atan2(worldPointerY - hero.y, worldPointerX - hero.x);
   }
-  o.x = clamp(o.x, 46, WORLD.w - 46); o.y = clamp(o.y, 46, WORLD.h - 46);
-}
-function update(dt) {
-  game.time = (game.time + dt / 300) % 1; // a full day every five minutes
-  game.weatherT -= dt;
-  if (game.weatherT <= 0) { game.weather = pick(['clear', 'clear', 'clear', 'rain', 'mist', 'fireflies']); game.weatherT = rand(45, 90); if (game.weather === 'rain') toast('Rain sweeps over the vale…'); }
-  if (game.bannerT > 0) game.bannerT -= dt;
-  if (game.toastT > 0) game.toastT -= dt;
-  if (AC && !game.muted) { musicT -= dt; if (musicT <= 0) { musicT = 0.42; const f = MELODY[noteIdx++ % MELODY.length]; if (f) tone(f, 0.5, 'triangle', 0.028); } }
-
-  // movement: WASD / arrows / touch stick; SHIFT sprints or gallops
-  let mx = (keys.has('d') || keys.has('arrowright') ? 1 : 0) - (keys.has('a') || keys.has('arrowleft') ? 1 : 0);
-  let my = (keys.has('s') || keys.has('arrowdown') ? 1 : 0) - (keys.has('w') || keys.has('arrowup') ? 1 : 0);
-  if (touchStick) { mx += touchStick.dx; my += touchStick.dy; }
-  const moving = Math.hypot(mx, my) > 0.12;
-  if (moving) { const m = Math.hypot(mx, my); mx /= m; my /= m; player.face = Math.atan2(my, mx); player.dir = mx < -0.1 ? -1 : mx > 0.1 ? 1 : player.dir; }
-  else if (!game.mapOpen) { const wx = cam.x + (mouse.x - VW / 2), wy = cam.y + (mouse.y - VH / 2); player.face = Math.atan2(wy - player.y, wx - player.x); }
-  const sprint = keys.has('shift') && player.stamina > 1 && moving;
-  const biome = biomeAt(player.x, player.y);
-  const onBridge = BRIDGES.some((b) => Math.hypot(player.x - b.x, player.y - b.y) < 120);
-  player.swimming = biome === 'water' && !onBridge && !player.mounted;
-  let speed = player.mounted ? (sprint ? 520 : 350) : sprint ? 330 : 218;
-  if (player.swimming) speed = 105;
-  if (biome === 'snow') speed *= 0.88;
-  if (sprint) player.stamina = Math.max(0, player.stamina - dt * (player.mounted ? 9 : 26));
-  else player.stamina = Math.min(100, player.stamina + dt * 20);
-  player.vx = lerp(player.vx, moving && !game.dialogue ? mx * speed : 0, 1 - Math.exp(-dt * 9));
-  player.vy = lerp(player.vy, moving && !game.dialogue ? my * speed : 0, 1 - Math.exp(-dt * 9));
-  player.x += player.vx * dt; player.y += player.vy * dt;
-  if (!player.swimming) collide(player, player.mounted ? 24 : 17);
-  else { player.x = clamp(player.x, 46, WORLD.w - 46); player.y = clamp(player.y, 46, WORLD.h - 46); if (moving && rng() < dt * 6) { burst(player.x, player.y + 8, '#bfe8ff', 3, 60); if (rng() < 0.3) sfx.splash(); } }
-  if (moving) player.walkT += dt * (player.mounted ? 11 : sprint ? 12 : 9);
-  if (player.swingT > 0) player.swingT -= dt;
-  if (player.hurtT > 0) player.hurtT -= dt;
-  if (player.mounted) { horse.x = player.x; horse.y = player.y + 6; horse.dir = player.dir; horse.gallopT = player.walkT; }
-  else if (horse.coming) {
-    const d = dist(horse, player);
-    if (d < 70) { horse.coming = false; player.mounted = true; toast('Bramble arrives — mounted! SHIFT to gallop.'); }
-    else { const a = Math.atan2(player.y - horse.y, player.x - horse.x); horse.x += Math.cos(a) * 430 * dt; horse.y += Math.sin(a) * 430 * dt; horse.dir = Math.cos(a) < 0 ? -1 : 1; horse.gallopT += dt * 11; }
-  }
-
-  // shards
-  for (const s of shards) {
-    if (s.taken) continue;
-    if (dist(player, s) < 52) {
-      s.taken = true; player.shards++; sfx.pickup(); burst(s.x, s.y - 18, '#ffd97a', 26, 160);
-      floater(s.x, s.y - 52, `✦ Lantern shard ${player.shards}`, '#ffd97a'); gainXp(15);
-      if (game.quest === 1 && player.shards >= 6) { game.quest = 2; sfx.quest(); toast('Six shards! Now light the five beacons — one shard each.'); }
-      else if (game.quest === 0) toast('A lantern shard! Elder Mira will want to see this.');
+  const sprinting = heldKeys.has('shift') && hero.stamina > 1 && moving;
+  const terrain = terrainKindAt(hero.x, hero.y);
+  const onBridge = BRIDGE_SPANS.some((span) => Math.hypot(hero.x - span.x, hero.y - span.y) < 120);
+  hero.swimming = terrain === 'water' && !onBridge && !hero.riding;
+  let pace = hero.riding ? (sprinting ? 520 : 350) : sprinting ? 330 : 218;
+  if (hero.swimming) pace = 105;
+  if (terrain === 'snowfield') pace *= 0.88;
+  if (sprinting) hero.stamina = Math.max(0, hero.stamina - dt * (hero.riding ? 9 : 26));
+  else hero.stamina = Math.min(100, hero.stamina + dt * 20);
+  const glide = 1 - Math.exp(-dt * 9);
+  hero.vx = mix(hero.vx, moving && !run.dialogue ? moveX * pace : 0, glide);
+  hero.vy = mix(hero.vy, moving && !run.dialogue ? moveY * pace : 0, glide);
+  hero.x += hero.vx * dt;
+  hero.y += hero.vy * dt;
+  if (!hero.swimming) {
+    pushOutOfBlockers(hero, hero.riding ? 24 : 17);
+  } else {
+    hero.x = clampNum(hero.x, 46, VALE.width - 46);
+    hero.y = clampNum(hero.y, 46, VALE.height - 46);
+    if (moving && dice() < dt * 6) {
+      spraySparks(hero.x, hero.y + 8, '#bfe8ff', 3, 60);
+      if (dice() < 0.3) cues.splash();
     }
   }
-  // drops
-  for (let i = drops.length - 1; i >= 0; i--) {
-    const d = drops[i]; d.t += dt;
-    if (dist(player, d) < 44) {
-      if (d.kind === 'coin') { player.coins++; sfx.coin(); floater(player.x, player.y - 46, '+1 coin', '#ffe9a8'); }
-      else { player.hp = Math.min(player.maxHp, player.hp + 2); floater(player.x, player.y - 46, '+2 ♥', '#ffb3c8'); sfx.pickup(); }
-      drops.splice(i, 1);
-    } else if (d.t > 40) drops.splice(i, 1);
-  }
-  // NPCs amble around home
-  for (const n of NPCS) {
-    n.wanderT -= dt;
-    if (n.wanderT <= 0) { n.wanderT = rand(2.5, 6); n.tx = n.homeX + rand(-70, 70); n.ty = n.homeY + rand(-46, 46); }
-    if (n.tx !== undefined && dist(player, n) > 110) { const d = Math.hypot(n.tx - n.x, n.ty - n.y); if (d > 6) { n.x += ((n.tx - n.x) / d) * 34 * dt; n.y += ((n.ty - n.y) / d) * 34 * dt; n.dir = n.tx < n.x ? -1 : 1; } }
-  }
-  // enemies: wander, chase in range, bite on contact
-  const night = game.time < 0.22 || game.time > 0.78;
-  for (const e of enemies) {
-    if (e.dead) { e.respawnT -= dt; if (e.respawnT <= 0) { e.dead = false; e.hp = e.maxHp; e.x = e.homeX; e.y = e.homeY; } continue; }
-    if (e.hitT > 0) e.hitT -= dt;
-    const d = dist(player, e), aggro = night ? 330 : 255;
-    let tx = 0, ty = 0;
-    if (d < aggro && !game.won) { tx = (player.x - e.x) / (d || 1); ty = (player.y - e.y) / (d || 1); if (d < 46) hurtPlayer(e.dmg, e.x, e.y); }
-    else { e.wanderT -= dt; if (e.wanderT <= 0) { e.wanderT = rand(2, 5); e.wa = rng() * 6.28; } tx = Math.cos(e.wa || 0) * 0.35; ty = Math.sin(e.wa || 0) * 0.35; if (Math.hypot(e.x - e.homeX, e.y - e.homeY) > 340) { tx = (e.homeX - e.x) / 340; ty = (e.homeY - e.y) / 340; } }
-    e.vx = lerp(e.vx, tx * e.spd, 1 - Math.exp(-dt * 4)); e.vy = lerp(e.vy, ty * e.spd, 1 - Math.exp(-dt * 4));
-    e.x += e.vx * dt; e.y += e.vy * dt;
-    if (biomeAt(e.x, e.y) === 'water') { e.x -= e.vx * dt; e.y -= e.vy * dt; }
-  }
-  for (const c of critters) { c.t -= dt; if (c.t <= 0) { c.t = rand(1.5, 4); c.dir = rng() * 6.28; } const sp = c.kind === 'bird' ? 90 : 42; c.x = clamp(c.x + Math.cos(c.dir) * sp * dt, 80, WORLD.w - 80); c.y = clamp(c.y + Math.sin(c.dir) * sp * dt, 80, WORLD.h - 80); }
-  for (let i = particles.length - 1; i >= 0; i--) { const p = particles[i]; p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 190 * dt; if (p.t > p.life) particles.splice(i, 1); }
-  for (let i = floaters.length - 1; i >= 0; i--) { const f = floaters[i]; f.t += dt; f.y -= 34 * dt; if (f.t > 1.6) floaters.splice(i, 1); }
-  // place discovery banners
-  for (const p of PLACES) {
-    if (!game.discovered.has(p.id) && Math.hypot(player.x - p.x, player.y - p.y) < 330) {
-      game.discovered.add(p.id); game.banner = p.name; game.bannerSub = 'Discovered — marked on your map (M)'; game.bannerT = 3.4; gainXp(12); tone(784, 0.3, 'triangle', 0.1);
+  if (moving) {
+    hero.stride += dt * (hero.riding ? 11 : sprinting ? 12 : 9);
+    // Dust under sprinting boots and galloping hooves.
+    if (sprinting && !hero.swimming && dice() < dt * 22) {
+      kickDust(hero.x - hero.vx * 0.04, hero.y + (hero.riding ? 26 : 6), hero.riding ? 3 : 2);
     }
   }
-  cam.x = lerp(cam.x, clamp(player.x, VW / 2 - 160, WORLD.w - VW / 2 + 160), 1 - Math.exp(-dt * 5));
-  cam.y = lerp(cam.y, clamp(player.y, VH / 2 - 120, WORLD.h - VH / 2 + 120), 1 - Math.exp(-dt * 5));
-  if (shake > 0) shake = Math.max(0, shake - dt * 26);
+  if (hero.swingTimer > 0) hero.swingTimer -= dt;
+  if (hero.hurtTimer > 0) hero.hurtTimer -= dt;
 }
 
-// ---------- rendering ----------
-function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
-function circle(x, y, r, fill) { ctx.beginPath(); ctx.arc(x, y, r, 0, 6.29); ctx.fillStyle = fill; ctx.fill(); }
-function ellipse(x, y, rx, ry, fill) { ctx.beginPath(); ctx.ellipse(x, y, rx, ry, 0, 0, 6.29); ctx.fillStyle = fill; ctx.fill(); }
-function shadow(x, y, rx) { ellipse(x, y, rx, rx * 0.32, 'rgba(20,30,20,0.22)'); }
-let view = { x: 0, y: 0 };
-const sx = (x) => x - view.x, sy = (y) => y - view.y;
-const onScreen = (x, y, m = 180) => x > view.x - m && x < view.x + VW + m && y > view.y - m && y < view.y + VH + m;
+function stepSteed(dt) {
+  if (hero.riding) {
+    steed.x = hero.x;
+    steed.y = hero.y + 6;
+    steed.facing = hero.facing;
+    steed.gallop = hero.stride;
+    return;
+  }
+  if (!steed.answering) return;
+  const d = gap(steed, hero);
+  if (d < 70) {
+    steed.answering = false;
+    hero.riding = true;
+    announce('Bramble arrives — mounted! SHIFT to gallop.');
+    return;
+  }
+  const heading = Math.atan2(hero.y - steed.y, hero.x - steed.x);
+  steed.x += Math.cos(heading) * 430 * dt;
+  steed.y += Math.sin(heading) * 430 * dt;
+  steed.facing = Math.cos(heading) < 0 ? -1 : 1;
+  steed.gallop += dt * 11;
+  if (dice() < dt * 18) kickDust(steed.x, steed.y + 24, 2);
+}
 
-function drawTerrain(t) {
-  const g = ctx.createLinearGradient(0, 0, VW, VH);
-  g.addColorStop(0, '#79b657'); g.addColorStop(0.55, '#69a84e'); g.addColorStop(1, '#5d9c4a');
-  ctx.fillStyle = g; ctx.fillRect(0, 0, VW, VH);
-  // soft biome washes
+function stepPickups(dt) {
+  for (const shard of shardPickups) {
+    if (shard.taken || gap(hero, shard) >= 52) continue;
+    shard.taken = true;
+    hero.shards++;
+    cues.shard();
+    spraySparks(shard.x, shard.y - 18, '#ffd97a', 26, 160);
+    floatText(shard.x, shard.y - 52, `✦ Lantern shard ${hero.shards}`, '#ffd97a');
+    awardXp(15);
+    if (run.quest === 1 && hero.shards >= 6) {
+      run.quest = 2;
+      cues.milestone();
+      announce('Six shards! Now light the five beacons — one shard each.');
+    } else if (run.quest === 0) {
+      announce('A lantern shard! Elder Mira will want to see this.');
+    }
+  }
+  for (let i = lootDrops.length - 1; i >= 0; i--) {
+    const drop = lootDrops[i];
+    drop.age += dt;
+    if (gap(hero, drop) < 44) {
+      if (drop.kind === 'coin') {
+        hero.coins++;
+        cues.coin();
+        floatText(hero.x, hero.y - 46, '+1 coin');
+      } else {
+        hero.health = Math.min(hero.maxHealth, hero.health + 2);
+        floatText(hero.x, hero.y - 46, '+2 ♥', '#ffb3c8');
+        cues.shard();
+      }
+      lootDrops.splice(i, 1);
+    } else if (drop.age > 40) {
+      lootDrops.splice(i, 1);
+    }
+  }
+}
+
+function stepVillagers(dt) {
+  for (const villager of villagers) {
+    villager.strollTimer -= dt;
+    if (villager.strollTimer <= 0) {
+      villager.strollTimer = between(2.5, 6);
+      villager.strollX = villager.homeX + between(-70, 70);
+      villager.strollY = villager.homeY + between(-46, 46);
+    }
+    // Villagers pause their stroll while the hero is close enough to talk.
+    if (gap(hero, villager) <= 110) continue;
+    const d = Math.hypot(villager.strollX - villager.x, villager.strollY - villager.y);
+    if (d > 6) {
+      villager.x += ((villager.strollX - villager.x) / d) * 34 * dt;
+      villager.y += ((villager.strollY - villager.y) / d) * 34 * dt;
+      villager.facing = villager.strollX < villager.x ? -1 : 1;
+    }
+  }
+}
+
+function stepFoes(dt) {
+  const night = run.clock < 0.22 || run.clock > 0.78;
+  const aggroRange = night ? 330 : 255; // foes hunt wider after dark
+  for (const foe of foes) {
+    if (foe.down) {
+      foe.reviveTimer -= dt;
+      if (foe.reviveTimer <= 0) {
+        foe.down = false;
+        foe.health = foe.maxHealth;
+        foe.x = foe.homeX;
+        foe.y = foe.homeY;
+      }
+      continue;
+    }
+    if (foe.flinch > 0) foe.flinch -= dt;
+    const d = gap(hero, foe);
+    let steerX = 0;
+    let steerY = 0;
+    if (d < aggroRange && !run.won) {
+      steerX = (hero.x - foe.x) / (d || 1);
+      steerY = (hero.y - foe.y) / (d || 1);
+      if (d < 46) woundHero(foe.bite, foe.x, foe.y);
+    } else {
+      foe.roamTimer -= dt;
+      if (foe.roamTimer <= 0) { foe.roamTimer = between(2, 5); foe.roamAngle = dice() * TAU; }
+      steerX = Math.cos(foe.roamAngle) * 0.35;
+      steerY = Math.sin(foe.roamAngle) * 0.35;
+      if (Math.hypot(foe.x - foe.homeX, foe.y - foe.homeY) > 340) {
+        steerX = (foe.homeX - foe.x) / 340;
+        steerY = (foe.homeY - foe.y) / 340;
+      }
+    }
+    const ease = 1 - Math.exp(-dt * 4);
+    foe.vx = mix(foe.vx, steerX * foe.pace, ease);
+    foe.vy = mix(foe.vy, steerY * foe.pace, ease);
+    foe.x += foe.vx * dt;
+    foe.y += foe.vy * dt;
+    if (terrainKindAt(foe.x, foe.y) === 'water') { foe.x -= foe.vx * dt; foe.y -= foe.vy * dt; }
+  }
+  for (const critter of wildlife) {
+    critter.timer -= dt;
+    if (critter.timer <= 0) { critter.timer = between(1.5, 4); critter.heading = dice() * TAU; }
+    const pace = critter.kind === 'bird' ? 90 : 42;
+    critter.x = clampNum(critter.x + Math.cos(critter.heading) * pace * dt, 80, VALE.width - 80);
+    critter.y = clampNum(critter.y + Math.sin(critter.heading) * pace * dt, 80, VALE.height - 80);
+  }
+}
+
+function stepEffectsAndDiscovery(dt) {
+  for (let i = sparks.length - 1; i >= 0; i--) {
+    const spark = sparks[i];
+    spark.age += dt;
+    spark.x += spark.vx * dt;
+    spark.y += spark.vy * dt;
+    spark.vy += (spark.dusty ? -30 : 190) * dt;
+    if (spark.age > spark.life) sparks.splice(i, 1);
+  }
+  for (let i = risingText.length - 1; i >= 0; i--) {
+    const text = risingText[i];
+    text.age += dt;
+    text.y -= 34 * dt;
+    if (text.age > 1.6) risingText.splice(i, 1);
+  }
+  for (const mark of LANDMARKS) {
+    if (!run.discovered.has(mark.key) && Math.hypot(hero.x - mark.x, hero.y - mark.y) < 330) {
+      run.discovered.add(mark.key);
+      run.banner = mark.label;
+      run.bannerSub = `Discovered ${run.discovered.size} of ${LANDMARKS.length} landmarks — marked on your map (M)`;
+      run.bannerTimer = 3.4;
+      awardXp(12);
+      playTone(784, 0.3, 'triangle', 0.1);
+    }
+  }
+  const follow = 1 - Math.exp(-dt * 5);
+  camera.x = mix(camera.x, clampNum(hero.x, view.w / 2 - 160, VALE.width - view.w / 2 + 160), follow);
+  camera.y = mix(camera.y, clampNum(hero.y, view.h / 2 - 120, VALE.height - view.h / 2 + 120), follow);
+  if (screenShake > 0) screenShake = Math.max(0, screenShake - dt * 26);
+}
+
+function simulate(dt) {
+  stepSkyAndTimers(dt);
+  stepHero(dt);
+  stepSteed(dt);
+  stepPickups(dt);
+  stepVillagers(dt);
+  stepFoes(dt);
+  stepEffectsAndDiscovery(dt);
+}
+
+// ============================ 6. painting ==================================
+
+// Camera window in world units; sx/sy project world points to the screen.
+const cameraWindow = { x: 0, y: 0 };
+const sx = (x) => x - cameraWindow.x;
+const sy = (y) => y - cameraWindow.y;
+const inView = (x, y, margin = 180) =>
+  x > cameraWindow.x - margin && x < cameraWindow.x + view.w + margin
+  && y > cameraWindow.y - margin && y < cameraWindow.y + view.h + margin;
+
+function roundedRect(x, y, w, h, r) { brush.beginPath(); brush.roundRect(x, y, w, h, r); }
+function disc(x, y, r, fill) {
+  brush.beginPath(); brush.arc(x, y, r, 0, TAU); brush.fillStyle = fill; brush.fill();
+}
+function oval(x, y, rx, ry, fill) {
+  brush.beginPath(); brush.ellipse(x, y, rx, ry, 0, 0, TAU); brush.fillStyle = fill; brush.fill();
+}
+function groundShadow(x, y, rx) { oval(x, y, rx, rx * 0.32, 'rgba(20,30,20,0.22)'); }
+function strokePolyline(points, width, colour) {
+  brush.beginPath();
+  points.forEach(([x, y], i) => (i ? brush.lineTo(sx(x), sy(y)) : brush.moveTo(sx(x), sy(y))));
+  brush.strokeStyle = colour;
+  brush.lineWidth = width;
+  brush.lineJoin = 'round';
+  brush.lineCap = 'round';
+  brush.stroke();
+}
+function signLabel(x, y, text, fontSize = 15) {
+  brush.font = `700 ${fontSize}px Georgia, serif`;
+  brush.textAlign = 'center';
+  const w = brush.measureText(text).width + 18;
+  brush.fillStyle = 'rgba(40,30,20,0.85)';
+  roundedRect(x - w / 2, y, w, fontSize + 8, (fontSize + 8) / 2);
+  brush.fill();
+  brush.fillStyle = '#ffe9c8';
+  brush.fillText(text, x, y + fontSize + 1);
+}
+
+function paintGround(now) {
+  const meadow = brush.createLinearGradient(0, 0, view.w, view.h);
+  meadow.addColorStop(0, '#79b657');
+  meadow.addColorStop(0.55, '#69a84e');
+  meadow.addColorStop(1, '#5d9c4a');
+  brush.fillStyle = meadow;
+  brush.fillRect(0, 0, view.w, view.h);
+  // Soft biome washes: pinewood shade, snowfield, dunes, shore, ruins dust.
   const washes = [
-    [750, 850, 980, 760, 'rgba(46,102,58,0.55)'], [4400, 750, 1050, 820, 'rgba(238,244,250,0.96)'],
-    [4400, 3050, 1080, 800, 'rgba(238,201,138,0.97)'], [2650, 650, 900, 620, 'rgba(140,175,105,0.5)'],
-    [1500, 3500, 1700, 520, 'rgba(240,220,170,0.85)'], [950, 2650, 760, 620, 'rgba(150,190,95,0.45)'],
+    [750, 850, 980, 760, 'rgba(46,102,58,0.55)'],
+    [4400, 750, 1050, 820, 'rgba(238,244,250,0.96)'],
+    [4400, 3050, 1080, 800, 'rgba(238,201,138,0.97)'],
+    [2650, 650, 900, 620, 'rgba(140,175,105,0.5)'],
+    [1500, 3500, 1700, 520, 'rgba(240,220,170,0.85)'],
+    [950, 2650, 760, 620, 'rgba(150,190,95,0.45)'],
     [3550, 1700, 760, 620, 'rgba(168,160,120,0.5)'],
   ];
-  for (const [x, y, rx, ry, c] of washes) if (onScreen(x, y, Math.max(rx, ry))) ellipse(sx(x), sy(y), rx, ry, c);
-  // meadow texture: deterministic speckles on a grid
-  const cell = 92, x0 = Math.floor(view.x / cell), x1 = Math.floor((view.x + VW) / cell), y0 = Math.floor(view.y / cell), y1 = Math.floor((view.y + VH) / cell);
-  for (let gy = y0; gy <= y1; gy++) for (let gx = x0; gx <= x1; gx++) {
-    const h = hash2(gx, gy), x = gx * cell + h * 60, y = gy * cell + hash2(gy, gx) * 60;
-    const b = biomeAt(x, y);
-    if (b === 'water') continue;
-    ctx.fillStyle = b === 'snow' ? 'rgba(255,255,255,0.7)' : b === 'desert' ? 'rgba(210,165,95,0.5)' : h > 0.5 ? 'rgba(255,255,220,0.10)' : 'rgba(30,80,35,0.12)';
-    ellipse(sx(x), sy(y), 16 + h * 26, 7 + h * 10, ctx.fillStyle);
+  for (const [x, y, rx, ry, colour] of washes) {
+    if (inView(x, y, Math.max(rx, ry))) oval(sx(x), sy(y), rx, ry, colour);
   }
-  // village square paving + plaza rings at landmarks
-  ellipse(sx(950), sy(2650), 330, 250, 'rgba(216,196,158,0.9)');
-  ellipse(sx(950), sy(2650), 250, 185, 'rgba(228,210,175,0.9)');
-  ellipse(sx(2650), sy(800), 300, 200, 'rgba(205,200,190,0.75)');
-  // roads: dark edge, sandy bed, centre stones
-  for (const road of ROADS) {
-    for (const [w, c] of [[64, 'rgba(122,96,64,0.85)'], [52, '#d9bd8a'], [38, '#e4c996']]) {
-      ctx.beginPath(); road.forEach(([x, y], i) => i ? ctx.lineTo(sx(x), sy(y)) : ctx.moveTo(sx(x), sy(y)));
-      ctx.strokeStyle = c; ctx.lineWidth = w; ctx.lineJoin = 'round'; ctx.lineCap = 'round'; ctx.stroke();
+  // Deterministic ground speckle on a grid, tinted per biome.
+  const cell = 92;
+  const colFrom = Math.floor(cameraWindow.x / cell);
+  const colTo = Math.floor((cameraWindow.x + view.w) / cell);
+  const rowFrom = Math.floor(cameraWindow.y / cell);
+  const rowTo = Math.floor((cameraWindow.y + view.h) / cell);
+  for (let row = rowFrom; row <= rowTo; row++) {
+    for (let col = colFrom; col <= colTo; col++) {
+      const hash = cellHash(col, row);
+      const x = col * cell + hash * 60;
+      const y = row * cell + cellHash(row, col) * 60;
+      const kind = terrainKindAt(x, y);
+      if (kind === 'water') continue;
+      const tint = kind === 'snowfield' ? 'rgba(255,255,255,0.7)'
+        : kind === 'dunes' ? 'rgba(210,165,95,0.5)'
+        : hash > 0.5 ? 'rgba(255,255,220,0.10)' : 'rgba(30,80,35,0.12)';
+      oval(sx(x), sy(y), 16 + hash * 26, 7 + hash * 10, tint);
     }
   }
-  // river + lake with animated sparkle
-  for (const [w, c] of [[118, 'rgba(214,196,150,0.9)'], [96, '#3d8fc4'], [72, '#4aa3d8']]) {
-    ctx.beginPath(); RIVER.forEach(([x, y], i) => i ? ctx.lineTo(sx(x), sy(y)) : ctx.moveTo(sx(x), sy(y)));
-    ctx.strokeStyle = c; ctx.lineWidth = w; ctx.lineJoin = 'round'; ctx.lineCap = 'round'; ctx.stroke();
+  // Paved village square and the castle forecourt.
+  oval(sx(950), sy(2650), 330, 250, 'rgba(216,196,158,0.9)');
+  oval(sx(950), sy(2650), 250, 185, 'rgba(228,210,175,0.9)');
+  oval(sx(2650), sy(800), 300, 200, 'rgba(205,200,190,0.75)');
+  // Roads in three passes: dark verge, sandy bed, pale centre.
+  for (const route of LANTERN_ROUTES) {
+    strokePolyline(route, 64, 'rgba(122,96,64,0.85)');
+    strokePolyline(route, 52, '#d9bd8a');
+    strokePolyline(route, 38, '#e4c996');
   }
-  ellipse(sx(LAKE.x), sy(LAKE.y), LAKE.rx + 26, LAKE.ry + 20, 'rgba(230,212,168,0.95)');
-  const lg = ctx.createRadialGradient(sx(LAKE.x - 120), sy(LAKE.y - 90), 60, sx(LAKE.x), sy(LAKE.y), LAKE.rx);
-  lg.addColorStop(0, '#63b8e2'); lg.addColorStop(1, '#2f7fb8');
-  ellipse(sx(LAKE.x), sy(LAKE.y), LAKE.rx, LAKE.ry, lg);
-  ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 3;
+  // River and lake, with drifting sparkle arcs on the lake surface.
+  strokePolyline(RIVER_POINTS, 118, 'rgba(214,196,150,0.9)');
+  strokePolyline(RIVER_POINTS, 96, '#3d8fc4');
+  strokePolyline(RIVER_POINTS, 72, '#4aa3d8');
+  oval(sx(LAKE_ELLIPSE.x), sy(LAKE_ELLIPSE.y), LAKE_ELLIPSE.rx + 26, LAKE_ELLIPSE.ry + 20, 'rgba(230,212,168,0.95)');
+  const lakeGradient = brush.createRadialGradient(
+    sx(LAKE_ELLIPSE.x - 120), sy(LAKE_ELLIPSE.y - 90), 60,
+    sx(LAKE_ELLIPSE.x), sy(LAKE_ELLIPSE.y), LAKE_ELLIPSE.rx,
+  );
+  lakeGradient.addColorStop(0, '#63b8e2');
+  lakeGradient.addColorStop(1, '#2f7fb8');
+  oval(sx(LAKE_ELLIPSE.x), sy(LAKE_ELLIPSE.y), LAKE_ELLIPSE.rx, LAKE_ELLIPSE.ry, lakeGradient);
+  brush.strokeStyle = 'rgba(255,255,255,0.35)';
+  brush.lineWidth = 3;
   for (let i = 0; i < 26; i++) {
-    const a = hash2(i, 7) * 6.28, r = 0.25 + hash2(i, 13) * 0.65;
-    const x = LAKE.x + Math.cos(a) * LAKE.rx * r, y = LAKE.y + Math.sin(a) * LAKE.ry * r + Math.sin(t * 1.6 + i) * 4;
-    if (!onScreen(x, y)) continue;
-    ctx.beginPath(); ctx.moveTo(sx(x) - 22, sy(y)); ctx.quadraticCurveTo(sx(x), sy(y) - 7, sx(x) + 22, sy(y)); ctx.stroke();
+    const angle = cellHash(i, 7) * TAU;
+    const radius = 0.25 + cellHash(i, 13) * 0.65;
+    const x = LAKE_ELLIPSE.x + Math.cos(angle) * LAKE_ELLIPSE.rx * radius;
+    const y = LAKE_ELLIPSE.y + Math.sin(angle) * LAKE_ELLIPSE.ry * radius + Math.sin(now * 1.6 + i) * 4;
+    if (!inView(x, y)) continue;
+    brush.beginPath();
+    brush.moveTo(sx(x) - 22, sy(y));
+    brush.quadraticCurveTo(sx(x), sy(y) - 7, sx(x) + 22, sy(y));
+    brush.stroke();
   }
-  // bridges: planks and rails
-  for (const b of BRIDGES) {
-    if (!onScreen(b.x, b.y, 260)) continue;
-    ctx.save(); ctx.translate(sx(b.x), sy(b.y)); ctx.rotate(b.a);
-    ctx.fillStyle = '#8a5f3a'; rr(-105, -34, 210, 68, 8); ctx.fill();
-    ctx.fillStyle = '#a3744a';
-    for (let i = -4; i <= 4; i++) ctx.fillRect(i * 23 - 9, -32, 18, 64);
-    ctx.fillStyle = '#6e4a2c'; ctx.fillRect(-108, -42, 216, 9); ctx.fillRect(-108, 33, 216, 9);
-    for (let i = -4; i <= 4; i++) { ctx.fillRect(i * 25 - 3, -46, 7, 16); ctx.fillRect(i * 25 - 3, 30, 7, 16); }
-    ctx.restore();
+  // Plank bridges where the roads cross the river.
+  for (const span of BRIDGE_SPANS) {
+    if (!inView(span.x, span.y, 260)) continue;
+    brush.save();
+    brush.translate(sx(span.x), sy(span.y));
+    brush.rotate(span.tilt);
+    brush.fillStyle = '#8a5f3a';
+    roundedRect(-105, -34, 210, 68, 8);
+    brush.fill();
+    brush.fillStyle = '#a3744a';
+    for (let i = -4; i <= 4; i++) brush.fillRect(i * 23 - 9, -32, 18, 64);
+    brush.fillStyle = '#6e4a2c';
+    brush.fillRect(-108, -42, 216, 9);
+    brush.fillRect(-108, 33, 216, 9);
+    for (let i = -4; i <= 4; i++) {
+      brush.fillRect(i * 25 - 3, -46, 7, 16);
+      brush.fillRect(i * 25 - 3, 30, 7, 16);
+    }
+    brush.restore();
   }
-  // world edge: misty mountains ring hint
-  ctx.fillStyle = 'rgba(70,90,80,0.35)';
-  ctx.fillRect(0, 0, VW, Math.max(0, sy(30))); ctx.fillRect(0, sy(WORLD.h - 30), VW, VH);
-  ctx.fillRect(0, 0, Math.max(0, sx(30)), VH); ctx.fillRect(sx(WORLD.w - 30), 0, VW, VH);
+  // Misty rim at the vale's edge.
+  brush.fillStyle = 'rgba(70,90,80,0.35)';
+  brush.fillRect(0, 0, view.w, Math.max(0, sy(30)));
+  brush.fillRect(0, sy(VALE.height - 30), view.w, view.h);
+  brush.fillRect(0, 0, Math.max(0, sx(30)), view.h);
+  brush.fillRect(sx(VALE.width - 30), 0, view.w, view.h);
 }
 
-function drawDecor(o, t) {
-  const x = sx(o.x), y = sy(o.y), s = o.s;
-  if (o.kind === 'grass') { ctx.strokeStyle = 'rgba(46,110,50,0.75)'; ctx.lineWidth = 2; for (let i = -2; i <= 2; i++) { ctx.beginPath(); ctx.moveTo(x + i * 4, y); ctx.quadraticCurveTo(x + i * 5, y - 9 * s, x + i * 7 + Math.sin(t * 2 + o.seed + i) * 2, y - 15 * s); ctx.stroke(); } return; }
-  if (o.kind === 'flower') { const c = ['#ff9ecb', '#ffd97a', '#c8a8ff', '#ffffff', '#ff8a7a'][Math.floor(o.hue * 5)]; for (let i = 0; i < 5; i++) circle(x + Math.cos(i * 1.26 + o.seed) * 6, y + Math.sin(i * 1.26) * 4 - 4, 3.4, c); circle(x, y - 4, 2.6, '#ffb340'); return; }
-  if (o.kind === 'mushroom') { ctx.fillStyle = '#f3e6d0'; ctx.fillRect(x - 3, y - 8, 6, 9); ctx.beginPath(); ctx.arc(x, y - 8, 10 * s, Math.PI, 0); ctx.fillStyle = '#c94f4f'; ctx.fill(); circle(x - 4, y - 13, 2, '#fff'); circle(x + 4, y - 11, 1.6, '#fff'); return; }
-  if (o.kind === 'shell') { ctx.beginPath(); ctx.arc(x, y, 7 * s, Math.PI, 0); ctx.fillStyle = '#ffd9c8'; ctx.fill(); ctx.strokeStyle = 'rgba(190,120,90,0.6)'; ctx.stroke(); return; }
-  if (o.kind === 'rock') { shadow(x, y + 8 * s, 26 * s); ctx.fillStyle = '#8d97a3'; ctx.beginPath(); ctx.moveTo(x - 26 * s, y + 8 * s); ctx.lineTo(x - 14 * s, y - 20 * s); ctx.lineTo(x + 8 * s, y - 27 * s); ctx.lineTo(x + 26 * s, y + 8 * s); ctx.closePath(); ctx.fill(); ctx.fillStyle = '#aab4c0'; ctx.beginPath(); ctx.moveTo(x - 14 * s, y - 20 * s); ctx.lineTo(x + 8 * s, y - 27 * s); ctx.lineTo(x + 12 * s, y + 6 * s); ctx.lineTo(x - 6 * s, y + 6 * s); ctx.closePath(); ctx.fill(); return; }
-  if (o.kind === 'cactus') { shadow(x, y + 6, 18 * s); ctx.fillStyle = '#3f8a5a'; rr(x - 8 * s, y - 52 * s, 16 * s, 58 * s, 8 * s); ctx.fill(); rr(x - 24 * s, y - 38 * s, 12 * s, 26 * s, 6 * s); ctx.fill(); rr(x + 12 * s, y - 30 * s, 12 * s, 22 * s, 6 * s); ctx.fill(); circle(x, y - 56 * s, 5, '#ff9ecb'); return; }
-  if (o.kind === 'lamp') {
-    shadow(x, y + 4, 12); ctx.fillStyle = '#4a3a28'; ctx.fillRect(x - 3, y - 56, 6, 58);
-    ctx.fillStyle = '#2f2a24'; rr(x - 11, y - 78, 22, 26, 5); ctx.fill();
-    const flick = 0.85 + Math.sin(t * 7 + o.seed) * 0.15;
-    circle(x, y - 65, 8 * flick, '#ffd97a'); circle(x, y - 65, 4, '#fff6d8');
-    return;
+function paintFlora(item, now) {
+  const x = sx(item.x);
+  const y = sy(item.y);
+  const s = item.scale;
+  switch (item.kind) {
+    case 'grass': {
+      brush.strokeStyle = 'rgba(46,110,50,0.75)';
+      brush.lineWidth = 2;
+      for (let i = -2; i <= 2; i++) {
+        brush.beginPath();
+        brush.moveTo(x + i * 4, y);
+        brush.quadraticCurveTo(x + i * 5, y - 9 * s, x + i * 7 + Math.sin(now * 2 + item.seed + i) * 2, y - 15 * s);
+        brush.stroke();
+      }
+      return;
+    }
+    case 'flower': {
+      const petal = ['#ff9ecb', '#ffd97a', '#c8a8ff', '#ffffff', '#ff8a7a'][Math.floor(item.tint * 5)];
+      for (let i = 0; i < 5; i++) {
+        disc(x + Math.cos(i * 1.26 + item.seed) * 6, y + Math.sin(i * 1.26) * 4 - 4, 3.4, petal);
+      }
+      disc(x, y - 4, 2.6, '#ffb340');
+      return;
+    }
+    case 'mushroom': {
+      brush.fillStyle = '#f3e6d0';
+      brush.fillRect(x - 3, y - 8, 6, 9);
+      brush.beginPath();
+      brush.arc(x, y - 8, 10 * s, Math.PI, 0);
+      brush.fillStyle = '#c94f4f';
+      brush.fill();
+      disc(x - 4, y - 13, 2, '#fff');
+      disc(x + 4, y - 11, 1.6, '#fff');
+      return;
+    }
+    case 'shell': {
+      brush.beginPath();
+      brush.arc(x, y, 7 * s, Math.PI, 0);
+      brush.fillStyle = '#ffd9c8';
+      brush.fill();
+      brush.strokeStyle = 'rgba(190,120,90,0.6)';
+      brush.stroke();
+      return;
+    }
+    case 'rock': {
+      groundShadow(x, y + 8 * s, 26 * s);
+      brush.fillStyle = '#8d97a3';
+      brush.beginPath();
+      brush.moveTo(x - 26 * s, y + 8 * s);
+      brush.lineTo(x - 14 * s, y - 20 * s);
+      brush.lineTo(x + 8 * s, y - 27 * s);
+      brush.lineTo(x + 26 * s, y + 8 * s);
+      brush.closePath();
+      brush.fill();
+      brush.fillStyle = '#aab4c0';
+      brush.beginPath();
+      brush.moveTo(x - 14 * s, y - 20 * s);
+      brush.lineTo(x + 8 * s, y - 27 * s);
+      brush.lineTo(x + 12 * s, y + 6 * s);
+      brush.lineTo(x - 6 * s, y + 6 * s);
+      brush.closePath();
+      brush.fill();
+      return;
+    }
+    case 'cactus': {
+      groundShadow(x, y + 6, 18 * s);
+      brush.fillStyle = '#3f8a5a';
+      roundedRect(x - 8 * s, y - 52 * s, 16 * s, 58 * s, 8 * s); brush.fill();
+      roundedRect(x - 24 * s, y - 38 * s, 12 * s, 26 * s, 6 * s); brush.fill();
+      roundedRect(x + 12 * s, y - 30 * s, 12 * s, 22 * s, 6 * s); brush.fill();
+      disc(x, y - 56 * s, 5, '#ff9ecb');
+      return;
+    }
+    case 'lamp': {
+      groundShadow(x, y + 4, 12);
+      brush.fillStyle = '#4a3a28';
+      brush.fillRect(x - 3, y - 56, 6, 58);
+      brush.fillStyle = '#2f2a24';
+      roundedRect(x - 11, y - 78, 22, 26, 5);
+      brush.fill();
+      const flicker = 0.85 + Math.sin(now * 7 + item.seed) * 0.15;
+      disc(x, y - 65, 8 * flicker, '#ffd97a');
+      disc(x, y - 65, 4, '#fff6d8');
+      return;
+    }
+    default:
+      break; // trees below
   }
-  // trees
-  shadow(x, y + 8 * s, 34 * s);
-  ctx.fillStyle = '#6e4a2c'; ctx.fillRect(x - 5 * s, y - 26 * s, 10 * s, 32 * s);
-  if (o.kind === 'pine') {
-    const snow = biomeAt(o.x, o.y) === 'snow';
-    for (let i = 0; i < 3; i++) { const w = (52 - i * 13) * s, top = y - (96 - i * 26) * s; ctx.beginPath(); ctx.moveTo(x - w / 2, top + 44 * s); ctx.lineTo(x, top); ctx.lineTo(x + w / 2, top + 44 * s); ctx.closePath(); ctx.fillStyle = snow ? ['#3a6e52', '#447a5c', '#4f8666'][i] : ['#2c5e3c', '#35704a', '#3f8256'][i]; ctx.fill(); if (snow) { ctx.beginPath(); ctx.moveTo(x - w / 4, top + 20 * s); ctx.lineTo(x, top); ctx.lineTo(x + w / 4, top + 20 * s); ctx.closePath(); ctx.fillStyle = 'rgba(255,255,255,0.85)'; ctx.fill(); } }
-  } else if (o.kind === 'palm') {
-    ctx.strokeStyle = '#8a6a42'; ctx.lineWidth = 7 * s; ctx.beginPath(); ctx.moveTo(x, y); ctx.quadraticCurveTo(x + 8 * s, y - 44 * s, x + 20 * s, y - 74 * s); ctx.stroke();
-    ctx.strokeStyle = '#3f9e5f'; ctx.lineWidth = 5 * s;
-    for (let i = 0; i < 6; i++) { const a = (i / 6) * 6.28 + o.seed; ctx.beginPath(); ctx.moveTo(x + 20 * s, y - 74 * s); ctx.quadraticCurveTo(x + 20 * s + Math.cos(a) * 34 * s, y - 74 * s + Math.sin(a) * 16 * s - 12, x + 20 * s + Math.cos(a) * 52 * s, y - 74 * s + Math.sin(a) * 30 * s + 8); ctx.stroke(); }
-    circle(x + 14 * s, y - 68 * s, 5, '#a3744a'); circle(x + 26 * s, y - 66 * s, 5, '#a3744a');
-  } else { // oak
-    const cols = ['#4a8f3f', '#57a34a', '#67b557'];
-    circle(x - 24 * s, y - 52 * s, 30 * s, cols[0]); circle(x + 24 * s, y - 52 * s, 30 * s, cols[0]);
-    circle(x, y - 78 * s, 38 * s, cols[1]); circle(x - 14 * s, y - 88 * s, 24 * s, cols[2]); circle(x + 18 * s, y - 66 * s, 22 * s, cols[2]);
-    if (o.hue > 0.6) for (let i = 0; i < 6; i++) circle(x + (hash2(o.seed, i) - 0.5) * 70 * s, y - 70 * s + (hash2(i, o.seed) - 0.5) * 44 * s, 3.4, '#ff7a6b');
+  groundShadow(x, y + 8 * s, 34 * s);
+  brush.fillStyle = '#6e4a2c';
+  brush.fillRect(x - 5 * s, y - 26 * s, 10 * s, 32 * s);
+  if (item.kind === 'pine') {
+    const snowy = terrainKindAt(item.x, item.y) === 'snowfield';
+    const tiers = snowy ? ['#3a6e52', '#447a5c', '#4f8666'] : ['#2c5e3c', '#35704a', '#3f8256'];
+    for (let tier = 0; tier < 3; tier++) {
+      const width = (52 - tier * 13) * s;
+      const top = y - (96 - tier * 26) * s;
+      brush.beginPath();
+      brush.moveTo(x - width / 2, top + 44 * s);
+      brush.lineTo(x, top);
+      brush.lineTo(x + width / 2, top + 44 * s);
+      brush.closePath();
+      brush.fillStyle = tiers[tier];
+      brush.fill();
+      if (snowy) {
+        brush.beginPath();
+        brush.moveTo(x - width / 4, top + 20 * s);
+        brush.lineTo(x, top);
+        brush.lineTo(x + width / 4, top + 20 * s);
+        brush.closePath();
+        brush.fillStyle = 'rgba(255,255,255,0.85)';
+        brush.fill();
+      }
+    }
+  } else if (item.kind === 'palm') {
+    brush.strokeStyle = '#8a6a42';
+    brush.lineWidth = 7 * s;
+    brush.beginPath();
+    brush.moveTo(x, y);
+    brush.quadraticCurveTo(x + 8 * s, y - 44 * s, x + 20 * s, y - 74 * s);
+    brush.stroke();
+    brush.strokeStyle = '#3f9e5f';
+    brush.lineWidth = 5 * s;
+    for (let frond = 0; frond < 6; frond++) {
+      const angle = (frond / 6) * TAU + item.seed;
+      brush.beginPath();
+      brush.moveTo(x + 20 * s, y - 74 * s);
+      brush.quadraticCurveTo(
+        x + 20 * s + Math.cos(angle) * 34 * s, y - 74 * s + Math.sin(angle) * 16 * s - 12,
+        x + 20 * s + Math.cos(angle) * 52 * s, y - 74 * s + Math.sin(angle) * 30 * s + 8,
+      );
+      brush.stroke();
+    }
+    disc(x + 14 * s, y - 68 * s, 5, '#a3744a');
+    disc(x + 26 * s, y - 66 * s, 5, '#a3744a');
+  } else { // oak canopy in three greens, some bearing fruit
+    disc(x - 24 * s, y - 52 * s, 30 * s, '#4a8f3f');
+    disc(x + 24 * s, y - 52 * s, 30 * s, '#4a8f3f');
+    disc(x, y - 78 * s, 38 * s, '#57a34a');
+    disc(x - 14 * s, y - 88 * s, 24 * s, '#67b557');
+    disc(x + 18 * s, y - 66 * s, 22 * s, '#67b557');
+    if (item.tint > 0.6) {
+      for (let i = 0; i < 6; i++) {
+        disc(x + (cellHash(item.seed, i) - 0.5) * 70 * s, y - 70 * s + (cellHash(i, item.seed) - 0.5) * 44 * s, 3.4, '#ff7a6b');
+      }
+    }
   }
 }
 
-function drawBuilding(b, t) {
-  const x = sx(b.x), y = sy(b.y);
-  if (b.kind === 'house') {
-    shadow(x, y + b.h / 2, b.w * 0.58);
-    ctx.fillStyle = b.wall; rr(x - b.w / 2, y - b.h / 2 + 18, b.w, b.h - 18, 6); ctx.fill();
-    ctx.strokeStyle = 'rgba(120,90,60,0.35)'; ctx.lineWidth = 2; rr(x - b.w / 2, y - b.h / 2 + 18, b.w, b.h - 18, 6); ctx.stroke();
-    ctx.fillStyle = b.roof; ctx.beginPath(); ctx.moveTo(x - b.w / 2 - 14, y - b.h / 2 + 26); ctx.lineTo(x, y - b.h / 2 - 38); ctx.lineTo(x + b.w / 2 + 14, y - b.h / 2 + 26); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = 'rgba(255,255,255,0.18)'; ctx.beginPath(); ctx.moveTo(x, y - b.h / 2 - 38); ctx.lineTo(x + b.w / 2 + 14, y - b.h / 2 + 26); ctx.lineTo(x, y - b.h / 2 + 26); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = '#7a5230'; rr(x - 15, y + b.h / 2 - 52, 30, 52, 12); ctx.fill(); circle(x + 8, y + b.h / 2 - 26, 3, '#ffd97a');
-    for (const wx of [-b.w / 4 - 8, b.w / 4 - 8]) { ctx.fillStyle = '#ffe9a8'; rr(x + wx, y - 6, 24, 26, 4); ctx.fill(); ctx.strokeStyle = '#7a5230'; ctx.strokeRect(x + wx, y - 6, 24, 26); ctx.beginPath(); ctx.moveTo(x + wx + 12, y - 6); ctx.lineTo(x + wx + 12, y + 20); ctx.stroke(); }
-    ctx.fillStyle = '#9a8a7a'; ctx.fillRect(x + b.w / 4, y - b.h / 2 - 30, 16, 30);
-    if (b.label) { ctx.font = '700 15px Georgia, serif'; ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(40,30,20,0.85)'; const w = ctx.measureText(b.label).width + 18; rr(x - w / 2, y + b.h / 2 + 6, w, 22, 11); ctx.fill(); ctx.fillStyle = '#ffe9c8'; ctx.fillText(b.label, x, y + b.h / 2 + 21); }
-    return;
+function paintHouse(b) {
+  const x = sx(b.x);
+  const y = sy(b.y);
+  groundShadow(x, y + b.h / 2, b.w * 0.58);
+  brush.fillStyle = b.wall;
+  roundedRect(x - b.w / 2, y - b.h / 2 + 18, b.w, b.h - 18, 6);
+  brush.fill();
+  brush.strokeStyle = 'rgba(120,90,60,0.35)';
+  brush.lineWidth = 2;
+  roundedRect(x - b.w / 2, y - b.h / 2 + 18, b.w, b.h - 18, 6);
+  brush.stroke();
+  brush.fillStyle = b.roof;
+  brush.beginPath();
+  brush.moveTo(x - b.w / 2 - 14, y - b.h / 2 + 26);
+  brush.lineTo(x, y - b.h / 2 - 38);
+  brush.lineTo(x + b.w / 2 + 14, y - b.h / 2 + 26);
+  brush.closePath();
+  brush.fill();
+  brush.fillStyle = 'rgba(255,255,255,0.18)';
+  brush.beginPath();
+  brush.moveTo(x, y - b.h / 2 - 38);
+  brush.lineTo(x + b.w / 2 + 14, y - b.h / 2 + 26);
+  brush.lineTo(x, y - b.h / 2 + 26);
+  brush.closePath();
+  brush.fill();
+  brush.fillStyle = '#7a5230';
+  roundedRect(x - 15, y + b.h / 2 - 52, 30, 52, 12);
+  brush.fill();
+  disc(x + 8, y + b.h / 2 - 26, 3, '#ffd97a');
+  for (const windowX of [-b.w / 4 - 8, b.w / 4 - 8]) {
+    brush.fillStyle = '#ffe9a8';
+    roundedRect(x + windowX, y - 6, 24, 26, 4);
+    brush.fill();
+    brush.strokeStyle = '#7a5230';
+    brush.strokeRect(x + windowX, y - 6, 24, 26);
+    brush.beginPath();
+    brush.moveTo(x + windowX + 12, y - 6);
+    brush.lineTo(x + windowX + 12, y + 20);
+    brush.stroke();
   }
+  brush.fillStyle = '#9a8a7a';
+  brush.fillRect(x + b.w / 4, y - b.h / 2 - 30, 16, 30);
+  if (b.sign) signLabel(x, y + b.h / 2 + 6, b.sign);
+}
+
+function paintStructure(b, now) {
+  const x = sx(b.x);
+  const y = sy(b.y);
+  if (b.kind === 'house') { paintHouse(b); return; }
   if (b.kind === 'fountain') {
-    ellipse(x, y + 16, 86, 34, 'rgba(20,40,40,0.25)');
-    ellipse(x, y, 84, 46, '#b8c4cc'); ellipse(x, y - 4, 72, 38, '#4aa3d8'); ellipse(x, y - 6, 52, 26, '#63b8e2');
-    ctx.fillStyle = '#9fb2bc'; ctx.fillRect(x - 9, y - 62, 18, 58); ellipse(x, y - 62, 30, 13, '#b8c4cc'); ellipse(x, y - 65, 22, 9, '#63b8e2');
-    ctx.strokeStyle = 'rgba(220,245,255,0.85)'; ctx.lineWidth = 3;
-    for (let i = 0; i < 6; i++) { const a = (i / 6) * 6.28 + t * 0.4; ctx.beginPath(); ctx.moveTo(x, y - 78); ctx.quadraticCurveTo(x + Math.cos(a) * 34, y - 96, x + Math.cos(a) * 56, y - 14 + Math.sin(a) * 18); ctx.stroke(); }
-    circle(x, y - 84, 7 + Math.sin(t * 5) * 1.6, '#dff4ff');
+    oval(x, y + 16, 86, 34, 'rgba(20,40,40,0.25)');
+    oval(x, y, 84, 46, '#b8c4cc');
+    oval(x, y - 4, 72, 38, '#4aa3d8');
+    oval(x, y - 6, 52, 26, '#63b8e2');
+    brush.fillStyle = '#9fb2bc';
+    brush.fillRect(x - 9, y - 62, 18, 58);
+    oval(x, y - 62, 30, 13, '#b8c4cc');
+    oval(x, y - 65, 22, 9, '#63b8e2');
+    brush.strokeStyle = 'rgba(220,245,255,0.85)';
+    brush.lineWidth = 3;
+    for (let jet = 0; jet < 6; jet++) {
+      const angle = (jet / 6) * TAU + now * 0.4;
+      brush.beginPath();
+      brush.moveTo(x, y - 78);
+      brush.quadraticCurveTo(x + Math.cos(angle) * 34, y - 96, x + Math.cos(angle) * 56, y - 14 + Math.sin(angle) * 18);
+      brush.stroke();
+    }
+    disc(x, y - 84, 7 + Math.sin(now * 5) * 1.6, '#dff4ff');
     return;
   }
   if (b.kind === 'windmill') {
-    shadow(x, y + 78, 62); ctx.fillStyle = '#e8dcc4'; ctx.beginPath(); ctx.moveTo(x - 44, y + 80); ctx.lineTo(x - 26, y - 70); ctx.lineTo(x + 26, y - 70); ctx.lineTo(x + 44, y + 80); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = '#8a5f3a'; ctx.beginPath(); ctx.moveTo(x - 36, y - 66); ctx.lineTo(x, y - 112); ctx.lineTo(x + 36, y - 66); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = '#7a5230'; rr(x - 13, y + 34, 26, 46, 10); ctx.fill();
-    ctx.save(); ctx.translate(x, y - 62); ctx.rotate(t * 0.55);
-    for (let i = 0; i < 4; i++) { ctx.rotate(Math.PI / 2); ctx.fillStyle = '#f6ecd8'; ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(14, -88); ctx.lineTo(30, -88); ctx.lineTo(8, 0); ctx.closePath(); ctx.fill(); ctx.strokeStyle = '#8a6a42'; ctx.stroke(); }
-    ctx.restore(); circle(x, y - 62, 8, '#6e4a2c');
+    groundShadow(x, y + 78, 62);
+    brush.fillStyle = '#e8dcc4';
+    brush.beginPath();
+    brush.moveTo(x - 44, y + 80); brush.lineTo(x - 26, y - 70);
+    brush.lineTo(x + 26, y - 70); brush.lineTo(x + 44, y + 80);
+    brush.closePath(); brush.fill();
+    brush.fillStyle = '#8a5f3a';
+    brush.beginPath();
+    brush.moveTo(x - 36, y - 66); brush.lineTo(x, y - 112); brush.lineTo(x + 36, y - 66);
+    brush.closePath(); brush.fill();
+    brush.fillStyle = '#7a5230';
+    roundedRect(x - 13, y + 34, 26, 46, 10); brush.fill();
+    brush.save();
+    brush.translate(x, y - 62);
+    brush.rotate(now * 0.55);
+    for (let sail = 0; sail < 4; sail++) {
+      brush.rotate(Math.PI / 2);
+      brush.fillStyle = '#f6ecd8';
+      brush.beginPath();
+      brush.moveTo(0, 0); brush.lineTo(14, -88); brush.lineTo(30, -88); brush.lineTo(8, 0);
+      brush.closePath(); brush.fill();
+      brush.strokeStyle = '#8a6a42'; brush.stroke();
+    }
+    brush.restore();
+    disc(x, y - 62, 8, '#6e4a2c');
     return;
   }
   if (b.kind === 'stall') {
-    shadow(x, y + 26, 38); ctx.fillStyle = '#a3744a'; ctx.fillRect(x - 30, y - 4, 60, 30);
-    const cols = ['#c94f4f', '#3f7ab8', '#e8a33c', '#57a34a', '#8a4a9e'];
-    for (let i = 0; i < 4; i++) { ctx.fillStyle = i % 2 ? '#fff6e8' : cols[Math.floor(b.hue * 5) % 5]; ctx.beginPath(); ctx.moveTo(x - 36 + i * 18, y - 6); ctx.lineTo(x - 27 + i * 18, y - 34); ctx.lineTo(x - 9 + i * 18, y - 34); ctx.lineTo(x - 18 + i * 18, y - 6); ctx.closePath(); ctx.fill(); }
-    for (let i = 0; i < 5; i++) circle(x - 20 + i * 10, y + 6, 5, ['#ff7a6b', '#ffb340', '#a8e063', '#ff9ecb', '#ffd97a'][i]);
+    groundShadow(x, y + 26, 38);
+    brush.fillStyle = '#a3744a';
+    brush.fillRect(x - 30, y - 4, 60, 30);
+    const awnings = ['#c94f4f', '#3f7ab8', '#e8a33c', '#57a34a', '#8a4a9e'];
+    for (let stripe = 0; stripe < 4; stripe++) {
+      brush.fillStyle = stripe % 2 ? '#fff6e8' : awnings[Math.floor(b.tint * 5) % 5];
+      brush.beginPath();
+      brush.moveTo(x - 36 + stripe * 18, y - 6);
+      brush.lineTo(x - 27 + stripe * 18, y - 34);
+      brush.lineTo(x - 9 + stripe * 18, y - 34);
+      brush.lineTo(x - 18 + stripe * 18, y - 6);
+      brush.closePath(); brush.fill();
+    }
+    const wares = ['#ff7a6b', '#ffb340', '#a8e063', '#ff9ecb', '#ffd97a'];
+    for (let i = 0; i < 5; i++) disc(x - 20 + i * 10, y + 6, 5, wares[i]);
     return;
   }
   if (b.kind === 'boat') {
-    const bob = Math.sin(t * 1.8 + b.x) * 3;
-    ctx.fillStyle = '#7a5230'; ctx.beginPath(); ctx.moveTo(x - 48, y + bob); ctx.lineTo(x + 48, y + bob); ctx.lineTo(x + 32, y + 24 + bob); ctx.lineTo(x - 32, y + 24 + bob); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = '#96683e'; ctx.fillRect(x - 48, y - 6 + bob, 96, 9);
-    ctx.strokeStyle = '#5e4028'; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(x, y + bob); ctx.lineTo(x, y - 62 + bob); ctx.stroke();
-    ctx.fillStyle = ['#fff6e8', '#ffd9c8', '#d8ecff', '#ffe9a8'][Math.floor(b.hue * 4) % 4];
-    ctx.beginPath(); ctx.moveTo(x + 3, y - 60 + bob); ctx.lineTo(x + 3, y - 8 + bob); ctx.lineTo(x + 38, y - 10 + bob); ctx.closePath(); ctx.fill();
+    const bob = Math.sin(now * 1.8 + b.x) * 3;
+    brush.fillStyle = '#7a5230';
+    brush.beginPath();
+    brush.moveTo(x - 48, y + bob); brush.lineTo(x + 48, y + bob);
+    brush.lineTo(x + 32, y + 24 + bob); brush.lineTo(x - 32, y + 24 + bob);
+    brush.closePath(); brush.fill();
+    brush.fillStyle = '#96683e';
+    brush.fillRect(x - 48, y - 6 + bob, 96, 9);
+    brush.strokeStyle = '#5e4028';
+    brush.lineWidth = 4;
+    brush.beginPath(); brush.moveTo(x, y + bob); brush.lineTo(x, y - 62 + bob); brush.stroke();
+    brush.fillStyle = ['#fff6e8', '#ffd9c8', '#d8ecff', '#ffe9a8'][Math.floor(b.tint * 4) % 4];
+    brush.beginPath();
+    brush.moveTo(x + 3, y - 60 + bob); brush.lineTo(x + 3, y - 8 + bob); brush.lineTo(x + 38, y - 10 + bob);
+    brush.closePath(); brush.fill();
     return;
   }
   if (b.kind === 'castle') {
-    shadow(x, y + 150, 240);
-    ctx.fillStyle = '#c9cfd8'; rr(x - 190, y - 60, 380, 210, 10); ctx.fill();
-    ctx.fillStyle = '#aeb8c4'; for (let i = 0; i < 10; i++) ctx.fillRect(x - 190 + i * 40, y - 84, 24, 28);
-    for (const tx of [-190, 190]) {
-      ctx.fillStyle = '#bcc6d2'; rr(x + tx - 52, y - 170, 104, 320, 12); ctx.fill();
-      ctx.fillStyle = '#3f6186'; ctx.beginPath(); ctx.moveTo(x + tx - 64, y - 164); ctx.lineTo(x + tx, y - 262); ctx.lineTo(x + tx + 64, y - 164); ctx.closePath(); ctx.fill();
-      ctx.strokeStyle = '#5e4028'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x + tx, y - 262); ctx.lineTo(x + tx, y - 296); ctx.stroke();
-      ctx.fillStyle = '#e8b64c'; ctx.beginPath(); ctx.moveTo(x + tx, y - 296); ctx.quadraticCurveTo(x + tx + 26 + Math.sin(t * 4 + tx) * 5, y - 288, x + tx, y - 278); ctx.closePath(); ctx.fill();
-      ctx.fillStyle = '#ffe9a8'; rr(x + tx - 11, y - 120, 22, 34, 10); ctx.fill(); rr(x + tx - 11, y - 40, 22, 34, 10); ctx.fill();
+    groundShadow(x, y + 150, 240);
+    brush.fillStyle = '#c9cfd8';
+    roundedRect(x - 190, y - 60, 380, 210, 10); brush.fill();
+    brush.fillStyle = '#aeb8c4';
+    for (let merlon = 0; merlon < 10; merlon++) brush.fillRect(x - 190 + merlon * 40, y - 84, 24, 28);
+    for (const towerX of [-190, 190]) {
+      brush.fillStyle = '#bcc6d2';
+      roundedRect(x + towerX - 52, y - 170, 104, 320, 12); brush.fill();
+      brush.fillStyle = '#3f6186';
+      brush.beginPath();
+      brush.moveTo(x + towerX - 64, y - 164); brush.lineTo(x + towerX, y - 262); brush.lineTo(x + towerX + 64, y - 164);
+      brush.closePath(); brush.fill();
+      brush.strokeStyle = '#5e4028';
+      brush.lineWidth = 3;
+      brush.beginPath(); brush.moveTo(x + towerX, y - 262); brush.lineTo(x + towerX, y - 296); brush.stroke();
+      brush.fillStyle = '#e8b64c';
+      brush.beginPath();
+      brush.moveTo(x + towerX, y - 296);
+      brush.quadraticCurveTo(x + towerX + 26 + Math.sin(now * 4 + towerX) * 5, y - 288, x + towerX, y - 278);
+      brush.closePath(); brush.fill();
+      brush.fillStyle = '#ffe9a8';
+      roundedRect(x + towerX - 11, y - 120, 22, 34, 10); brush.fill();
+      roundedRect(x + towerX - 11, y - 40, 22, 34, 10); brush.fill();
     }
-    ctx.fillStyle = '#d4dbe4'; rr(x - 70, y - 150, 140, 300, 10); ctx.fill();
-    ctx.fillStyle = '#2f4a6e'; ctx.beginPath(); ctx.moveTo(x - 84, y - 144); ctx.lineTo(x, y - 252); ctx.lineTo(x + 84, y - 144); ctx.closePath(); ctx.fill();
-    circle(x, y - 92, 30, '#ffe9a8'); ctx.strokeStyle = '#8a6a42'; ctx.lineWidth = 5; ctx.beginPath(); ctx.arc(x, y - 92, 30, 0, 6.29); ctx.stroke();
-    ctx.fillStyle = '#5e4630'; rr(x - 34, y + 62, 68, 88, 30); ctx.fill();
-    ctx.font = '700 19px Georgia, serif'; ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(40,30,20,0.85)'; rr(x - 104, y + 158, 208, 27, 13); ctx.fill(); ctx.fillStyle = '#ffe9c8'; ctx.fillText('Castle Dawnspire', x, y + 177);
+    brush.fillStyle = '#d4dbe4';
+    roundedRect(x - 70, y - 150, 140, 300, 10); brush.fill();
+    brush.fillStyle = '#2f4a6e';
+    brush.beginPath();
+    brush.moveTo(x - 84, y - 144); brush.lineTo(x, y - 252); brush.lineTo(x + 84, y - 144);
+    brush.closePath(); brush.fill();
+    disc(x, y - 92, 30, '#ffe9a8');
+    brush.strokeStyle = '#8a6a42';
+    brush.lineWidth = 5;
+    brush.beginPath(); brush.arc(x, y - 92, 30, 0, TAU); brush.stroke();
+    brush.fillStyle = '#5e4630';
+    roundedRect(x - 34, y + 62, 68, 88, 30); brush.fill();
+    signLabel(x, y + 158, 'Castle Dawnspire', 19);
     return;
   }
-  if (b.kind === 'gate') {
-    const lit = BEACONS.filter((z) => z.lit).length, glow = game.quest >= 3 || game.won;
-    shadow(x, y + 66, 110);
-    for (const gx of [-72, 72]) { ctx.fillStyle = '#aeb8c4'; rr(x + gx - 24, y - 96, 48, 164, 8); ctx.fill(); ctx.fillStyle = '#8d99a8'; rr(x + gx - 30, y - 116, 60, 26, 6); ctx.fill(); circle(x + gx, y - 128, 13, lit > 0 ? '#ffd97a' : '#6a7684'); }
-    ctx.fillStyle = '#bcc6d2'; rr(x - 96, y - 118, 192, 34, 10); ctx.fill();
-    const gg = ctx.createLinearGradient(x, y - 84, x, y + 68);
-    gg.addColorStop(0, glow ? 'rgba(255,217,122,0.95)' : 'rgba(90,110,140,0.75)'); gg.addColorStop(1, glow ? 'rgba(255,158,203,0.75)' : 'rgba(50,64,88,0.8)');
-    ctx.fillStyle = gg; rr(x - 48, y - 84, 96, 152, 44); ctx.fill();
-    if (glow) for (let i = 0; i < 14; i++) circle(x + (hash2(i, 3) - 0.5) * 80, y - 70 + ((t * 46 + i * 37) % 130), 2.6, 'rgba(255,255,240,0.9)');
-    ctx.font = '700 16px Georgia, serif'; ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(40,30,20,0.85)'; rr(x - 74, y + 76, 148, 25, 12); ctx.fill(); ctx.fillStyle = '#ffe9c8'; ctx.fillText(`✦ Dawn Gate ${lit}/5`, x, y + 93);
+  if (b.kind === 'dawnGate') {
+    const litCount = beaconTowers.filter((tower) => tower.lit).length;
+    const awake = run.quest >= 3 || run.won;
+    groundShadow(x, y + 66, 110);
+    for (const pillarX of [-72, 72]) {
+      brush.fillStyle = '#aeb8c4';
+      roundedRect(x + pillarX - 24, y - 96, 48, 164, 8); brush.fill();
+      brush.fillStyle = '#8d99a8';
+      roundedRect(x + pillarX - 30, y - 116, 60, 26, 6); brush.fill();
+      disc(x + pillarX, y - 128, 13, litCount > 0 ? '#ffd97a' : '#6a7684');
+    }
+    brush.fillStyle = '#bcc6d2';
+    roundedRect(x - 96, y - 118, 192, 34, 10); brush.fill();
+    const portal = brush.createLinearGradient(x, y - 84, x, y + 68);
+    portal.addColorStop(0, awake ? 'rgba(255,217,122,0.95)' : 'rgba(90,110,140,0.75)');
+    portal.addColorStop(1, awake ? 'rgba(255,158,203,0.75)' : 'rgba(50,64,88,0.8)');
+    brush.fillStyle = portal;
+    roundedRect(x - 48, y - 84, 96, 152, 44); brush.fill();
+    if (awake) {
+      for (let mote = 0; mote < 14; mote++) {
+        disc(x + (cellHash(mote, 3) - 0.5) * 80, y - 70 + ((now * 46 + mote * 37) % 130), 2.6, 'rgba(255,255,240,0.9)');
+      }
+    }
+    signLabel(x, y + 76, `✦ Dawn Gate ${litCount}/5`, 16);
     return;
   }
   if (b.kind === 'ruin') {
-    shadow(x, y + 82, 140);
-    for (const [cx, ch] of [[-104, 120], [-52, 168], [0, 92], [52, 150], [104, 108]]) {
-      ctx.fillStyle = '#c4bba6'; rr(x + cx - 17, y + 70 - ch, 34, ch, 5); ctx.fill();
-      ctx.fillStyle = '#a89c84'; rr(x + cx - 22, y + 62 - ch, 44, 15, 4); ctx.fill();
-      ctx.strokeStyle = 'rgba(90,80,60,0.4)'; ctx.beginPath(); ctx.moveTo(x + cx - 17, y + 70 - ch / 2); ctx.lineTo(x + cx + 17, y + 70 - ch / 2); ctx.stroke();
+    groundShadow(x, y + 82, 140);
+    const columns = [[-104, 120], [-52, 168], [0, 92], [52, 150], [104, 108]];
+    for (const [offsetX, height] of columns) {
+      brush.fillStyle = '#c4bba6';
+      roundedRect(x + offsetX - 17, y + 70 - height, 34, height, 5); brush.fill();
+      brush.fillStyle = '#a89c84';
+      roundedRect(x + offsetX - 22, y + 62 - height, 44, 15, 4); brush.fill();
+      brush.strokeStyle = 'rgba(90,80,60,0.4)';
+      brush.beginPath();
+      brush.moveTo(x + offsetX - 17, y + 70 - height / 2);
+      brush.lineTo(x + offsetX + 17, y + 70 - height / 2);
+      brush.stroke();
     }
-    ctx.fillStyle = '#b8ae96'; rr(x - 128, y - 118, 256, 24, 6); ctx.fill();
-    ellipse(x, y + 78, 130, 26, 'rgba(150,140,115,0.8)');
+    brush.fillStyle = '#b8ae96';
+    roundedRect(x - 128, y - 118, 256, 24, 6); brush.fill();
+    oval(x, y + 78, 130, 26, 'rgba(150,140,115,0.8)');
     return;
   }
   if (b.kind === 'lighthouse') {
-    shadow(x, y + 96, 54);
-    for (let i = 0; i < 5; i++) { ctx.fillStyle = i % 2 ? '#f6f0e6' : '#c94f4f'; const w = 62 - i * 6; ctx.fillRect(x - w / 2, y + 92 - (i + 1) * 38, w, 38); }
-    ctx.fillStyle = '#3a3f4a'; rr(x - 24, y - 128, 48, 34, 6); ctx.fill(); circle(x, y - 111, 13, '#ffd97a');
-    ctx.beginPath(); ctx.moveTo(x - 30, y - 126); ctx.lineTo(x, y - 162); ctx.lineTo(x + 30, y - 126); ctx.closePath(); ctx.fill();
+    groundShadow(x, y + 96, 54);
+    for (let band = 0; band < 5; band++) {
+      brush.fillStyle = band % 2 ? '#f6f0e6' : '#c94f4f';
+      const width = 62 - band * 6;
+      brush.fillRect(x - width / 2, y + 92 - (band + 1) * 38, width, 38);
+    }
+    brush.fillStyle = '#3a3f4a';
+    roundedRect(x - 24, y - 128, 48, 34, 6); brush.fill();
+    disc(x, y - 111, 13, '#ffd97a');
+    brush.beginPath();
+    brush.moveTo(x - 30, y - 126); brush.lineTo(x, y - 162); brush.lineTo(x + 30, y - 126);
+    brush.closePath(); brush.fill();
     return;
   }
-  if (b.kind === 'peak') {
-    ctx.fillStyle = '#dfe9f2'; ctx.beginPath(); ctx.moveTo(x - 220, y + 160); ctx.lineTo(x, y - 190); ctx.lineTo(x + 220, y + 160); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = '#b9cbdd'; ctx.beginPath(); ctx.moveTo(x, y - 190); ctx.lineTo(x + 220, y + 160); ctx.lineTo(x + 40, y + 160); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.moveTo(x - 62, y - 92); ctx.lineTo(x, y - 190); ctx.lineTo(x + 62, y - 92); ctx.lineTo(x + 26, y - 112); ctx.lineTo(x, y - 84); ctx.lineTo(x - 30, y - 116); ctx.closePath(); ctx.fill();
+  if (b.kind === 'summit') {
+    brush.fillStyle = '#dfe9f2';
+    brush.beginPath();
+    brush.moveTo(x - 220, y + 160); brush.lineTo(x, y - 190); brush.lineTo(x + 220, y + 160);
+    brush.closePath(); brush.fill();
+    brush.fillStyle = '#b9cbdd';
+    brush.beginPath();
+    brush.moveTo(x, y - 190); brush.lineTo(x + 220, y + 160); brush.lineTo(x + 40, y + 160);
+    brush.closePath(); brush.fill();
+    brush.fillStyle = '#ffffff';
+    brush.beginPath();
+    brush.moveTo(x - 62, y - 92); brush.lineTo(x, y - 190); brush.lineTo(x + 62, y - 92);
+    brush.lineTo(x + 26, y - 112); brush.lineTo(x, y - 84); brush.lineTo(x - 30, y - 116);
+    brush.closePath(); brush.fill();
     return;
   }
-  if (b.kind === 'dune') { ellipse(x, y, b.w / 2, b.h / 2, 'rgba(232,190,120,0.75)'); ctx.strokeStyle = 'rgba(200,155,90,0.65)'; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(x - b.w / 3, y + 10); ctx.quadraticCurveTo(x, y - b.h / 3, x + b.w / 3, y + 16); ctx.stroke(); return; }
+  if (b.kind === 'dune') {
+    oval(x, y, b.w / 2, b.h / 2, 'rgba(232,190,120,0.75)');
+    brush.strokeStyle = 'rgba(200,155,90,0.65)';
+    brush.lineWidth = 4;
+    brush.beginPath();
+    brush.moveTo(x - b.w / 3, y + 10);
+    brush.quadraticCurveTo(x, y - b.h / 3, x + b.w / 3, y + 16);
+    brush.stroke();
+  }
 }
 
-function drawPerson(x, y, opts) {
-  const { color, hat, dir = 1, walkT = 0, scale = 1, name = '', role = '', hurt = false } = opts;
-  const bob = Math.abs(Math.sin(walkT)) * 3, legSwing = Math.sin(walkT) * 9;
-  shadow(x, y + 4, 19 * scale);
-  ctx.save(); ctx.translate(x, y); ctx.scale(dir * scale, scale);
-  ctx.strokeStyle = '#4a3a30'; ctx.lineWidth = 7; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(-4, -16 - bob); ctx.lineTo(-4 + legSwing, 0); ctx.moveTo(5, -16 - bob); ctx.lineTo(5 - legSwing, 0); ctx.stroke();
-  ctx.fillStyle = hurt ? '#ff8a8a' : color;
-  ctx.beginPath(); ctx.moveTo(-14, -14 - bob); ctx.quadraticCurveTo(-16, -46 - bob, 0, -50 - bob); ctx.quadraticCurveTo(16, -46 - bob, 14, -14 - bob); ctx.quadraticCurveTo(0, -6 - bob, -14, -14 - bob); ctx.fill();
-  ctx.fillStyle = 'rgba(255,255,255,0.22)'; ctx.fillRect(-3, -48 - bob, 6, 34);
-  ctx.strokeStyle = hurt ? '#ff8a8a' : color; ctx.lineWidth = 8;
-  ctx.beginPath(); ctx.moveTo(10, -42 - bob); ctx.lineTo(20, -24 - bob + Math.sin(walkT) * 4); ctx.stroke();
-  circle(0, -60 - bob, 13, '#f2c49b');
-  ctx.fillStyle = hat; ctx.beginPath(); ctx.arc(0, -64 - bob, 14, Math.PI, 0); ctx.fill(); ctx.fillRect(-17, -66 - bob, 34, 5);
-  circle(5, -60 - bob, 2, '#2a2118'); circle(11, -60 - bob, 2, '#2a2118');
-  ctx.strokeStyle = 'rgba(120,70,50,0.8)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(7, -54 - bob, 4, 0.2, 2.4); ctx.stroke();
-  ctx.restore();
+// A little cloaked figure used for villagers and the hero alike.
+function paintFigure(x, y, look) {
+  const { coat, hat, facing = 1, stride = 0, scale = 1, name = '', role = '', hurt = false } = look;
+  const bob = Math.abs(Math.sin(stride)) * 3;
+  const legSwing = Math.sin(stride) * 9;
+  groundShadow(x, y + 4, 19 * scale);
+  brush.save();
+  brush.translate(x, y);
+  brush.scale(facing * scale, scale);
+  brush.strokeStyle = '#4a3a30';
+  brush.lineWidth = 7;
+  brush.lineCap = 'round';
+  brush.beginPath();
+  brush.moveTo(-4, -16 - bob); brush.lineTo(-4 + legSwing, 0);
+  brush.moveTo(5, -16 - bob); brush.lineTo(5 - legSwing, 0);
+  brush.stroke();
+  brush.fillStyle = hurt ? '#ff8a8a' : coat;
+  brush.beginPath();
+  brush.moveTo(-14, -14 - bob);
+  brush.quadraticCurveTo(-16, -46 - bob, 0, -50 - bob);
+  brush.quadraticCurveTo(16, -46 - bob, 14, -14 - bob);
+  brush.quadraticCurveTo(0, -6 - bob, -14, -14 - bob);
+  brush.fill();
+  brush.fillStyle = 'rgba(255,255,255,0.22)';
+  brush.fillRect(-3, -48 - bob, 6, 34);
+  brush.strokeStyle = hurt ? '#ff8a8a' : coat;
+  brush.lineWidth = 8;
+  brush.beginPath();
+  brush.moveTo(10, -42 - bob);
+  brush.lineTo(20, -24 - bob + Math.sin(stride) * 4);
+  brush.stroke();
+  disc(0, -60 - bob, 13, '#f2c49b');
+  brush.fillStyle = hat;
+  brush.beginPath();
+  brush.arc(0, -64 - bob, 14, Math.PI, 0);
+  brush.fill();
+  brush.fillRect(-17, -66 - bob, 34, 5);
+  disc(5, -60 - bob, 2, '#2a2118');
+  disc(11, -60 - bob, 2, '#2a2118');
+  brush.strokeStyle = 'rgba(120,70,50,0.8)';
+  brush.lineWidth = 2;
+  brush.beginPath();
+  brush.arc(7, -54 - bob, 4, 0.2, 2.4);
+  brush.stroke();
+  brush.restore();
   if (name) {
-    ctx.font = '700 14px Georgia, serif'; ctx.textAlign = 'center';
-    const label = role ? `${name} · ${role}` : name, w = ctx.measureText(label).width + 16;
-    ctx.fillStyle = 'rgba(24,28,38,0.72)'; rr(x - w / 2, y - 104 * scale, w, 21, 10); ctx.fill();
-    ctx.fillStyle = '#fff3d6'; ctx.fillText(label, x, y - 104 * scale + 15);
+    brush.font = '700 14px Georgia, serif';
+    brush.textAlign = 'center';
+    const label = role ? `${name} · ${role}` : name;
+    const w = brush.measureText(label).width + 16;
+    brush.fillStyle = 'rgba(24,28,38,0.72)';
+    roundedRect(x - w / 2, y - 104 * scale, w, 21, 10);
+    brush.fill();
+    brush.fillStyle = '#fff3d6';
+    brush.fillText(label, x, y - 104 * scale + 15);
   }
 }
-function drawHorse(x, y, dir, gallopT, ridden) {
-  const bob = Math.abs(Math.sin(gallopT)) * (ridden ? 5 : 2);
-  shadow(x, y + 8, 44);
-  ctx.save(); ctx.translate(x, y - bob); ctx.scale(dir, 1);
-  ctx.strokeStyle = '#5e4028'; ctx.lineWidth = 8; ctx.lineCap = 'round';
-  const ls = Math.sin(gallopT) * 16;
-  ctx.beginPath();
-  ctx.moveTo(-26, 2); ctx.lineTo(-30 + ls, 30); ctx.moveTo(-16, 4); ctx.lineTo(-12 - ls, 30);
-  ctx.moveTo(24, 2); ctx.lineTo(28 - ls, 30); ctx.moveTo(33, 0); ctx.lineTo(38 + ls, 30); ctx.stroke();
-  ctx.fillStyle = '#8a5a36'; ellipse(0, -12, 46, 24, '#8a5a36');
-  ctx.fillStyle = '#9c6a42'; ellipse(-4, -18, 38, 18, '#9c6a42');
-  ctx.save(); ctx.translate(38, -26); ctx.rotate(0.55); ellipse(0, 0, 26, 13, '#8a5a36'); ctx.restore();
-  ellipse(58, -42, 19, 11, '#9c6a42');
-  ctx.fillStyle = '#6e4526'; ctx.beginPath(); ctx.moveTo(44, -52); ctx.lineTo(50, -70); ctx.lineTo(56, -50); ctx.closePath(); ctx.fill();
-  ctx.strokeStyle = '#4a2f1c'; ctx.lineWidth = 9; ctx.beginPath(); ctx.moveTo(30, -48); ctx.quadraticCurveTo(14, -34, 16, -8); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(-44, -22); ctx.quadraticCurveTo(-62, -6, -56, 22); ctx.stroke();
-  circle(64, -45, 2.6, '#1c140e'); circle(74, -38, 2.2, '#5e4028');
-  ctx.fillStyle = '#b5523c'; rr(-20, -38, 42, 18, 6); ctx.fill();
-  ctx.fillStyle = '#e8b64c'; ctx.fillRect(-20, -24, 42, 5);
-  ctx.restore();
+
+function paintSteed(x, y, facing, gallop, ridden) {
+  const bob = Math.abs(Math.sin(gallop)) * (ridden ? 5 : 2);
+  groundShadow(x, y + 8, 44);
+  brush.save();
+  brush.translate(x, y - bob);
+  brush.scale(facing, 1);
+  brush.strokeStyle = '#5e4028';
+  brush.lineWidth = 8;
+  brush.lineCap = 'round';
+  const legSwing = Math.sin(gallop) * 16;
+  brush.beginPath();
+  brush.moveTo(-26, 2); brush.lineTo(-30 + legSwing, 30);
+  brush.moveTo(-16, 4); brush.lineTo(-12 - legSwing, 30);
+  brush.moveTo(24, 2); brush.lineTo(28 - legSwing, 30);
+  brush.moveTo(33, 0); brush.lineTo(38 + legSwing, 30);
+  brush.stroke();
+  oval(0, -12, 46, 24, '#8a5a36');
+  oval(-4, -18, 38, 18, '#9c6a42');
+  brush.save();
+  brush.translate(38, -26);
+  brush.rotate(0.55);
+  oval(0, 0, 26, 13, '#8a5a36');
+  brush.restore();
+  oval(58, -42, 19, 11, '#9c6a42');
+  brush.fillStyle = '#6e4526';
+  brush.beginPath();
+  brush.moveTo(44, -52); brush.lineTo(50, -70); brush.lineTo(56, -50);
+  brush.closePath(); brush.fill();
+  brush.strokeStyle = '#4a2f1c';
+  brush.lineWidth = 9;
+  brush.beginPath();
+  brush.moveTo(30, -48);
+  brush.quadraticCurveTo(14, -34, 16, -8);
+  brush.stroke();
+  brush.beginPath();
+  brush.moveTo(-44, -22);
+  brush.quadraticCurveTo(-62, -6, -56, 22);
+  brush.stroke();
+  disc(64, -45, 2.6, '#1c140e');
+  disc(74, -38, 2.2, '#5e4028');
+  brush.fillStyle = '#b5523c';
+  roundedRect(-20, -38, 42, 18, 6);
+  brush.fill();
+  brush.fillStyle = '#e8b64c';
+  brush.fillRect(-20, -24, 42, 5);
+  brush.restore();
 }
-function drawPlayer(t) {
-  const x = sx(player.x), y = sy(player.y);
-  if (player.mounted) {
-    drawHorse(x, y + 16, player.dir, horse.gallopT, true);
-    drawPerson(x, y - 34, { color: '#2f7a6e', hat: '#e8b64c', dir: player.dir, walkT: 0, hurt: player.hurtT > 0.55 });
-  } else if (player.swimming) {
-    ellipse(x, y + 4, 30, 12, 'rgba(220,245,255,0.55)');
-    drawPerson(x, y + 16, { color: '#2f7a6e', hat: '#e8b64c', dir: player.dir, walkT: player.walkT, hurt: player.hurtT > 0.55 });
-    ellipse(x, y + 8, 34, 13, 'rgba(99,184,226,0.55)');
+
+function paintHero(now) {
+  const x = sx(hero.x);
+  const y = sy(hero.y);
+  const hurtFlash = hero.hurtTimer > 0.55;
+  if (hero.riding) {
+    paintSteed(x, y + 16, hero.facing, steed.gallop, true);
+    paintFigure(x, y - 34, { coat: '#2f7a6e', hat: '#e8b64c', facing: hero.facing, stride: 0, hurt: hurtFlash });
+  } else if (hero.swimming) {
+    oval(x, y + 4, 30, 12, 'rgba(220,245,255,0.55)');
+    paintFigure(x, y + 16, { coat: '#2f7a6e', hat: '#e8b64c', facing: hero.facing, stride: hero.stride, hurt: hurtFlash });
+    oval(x, y + 8, 34, 13, 'rgba(99,184,226,0.55)');
   } else {
-    const moving = Math.hypot(player.vx, player.vy) > 24;
-    drawPerson(x, y, { color: '#2f7a6e', hat: '#e8b64c', dir: player.dir, walkT: moving ? player.walkT : t * 1.4, hurt: player.hurtT > 0.55 });
+    const moving = Math.hypot(hero.vx, hero.vy) > 24;
+    paintFigure(x, y, {
+      coat: '#2f7a6e', hat: '#e8b64c', facing: hero.facing,
+      stride: moving ? hero.stride : now * 1.4, hurt: hurtFlash,
+    });
   }
-  // sword: idle at side, sweeping arc while swinging
-  const baseY = player.mounted ? y - 74 : y - 42;
-  ctx.save(); ctx.translate(x + player.dir * 16, baseY);
-  if (player.swingT > 0) {
-    const p = 1 - player.swingT / 0.32, a = player.face - 1.5 + p * 3;
-    ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.lineWidth = 10; ctx.lineCap = 'round';
-    ctx.beginPath(); ctx.arc(-player.dir * 16, 0, 74, player.face - 1.5, a); ctx.stroke();
-    ctx.rotate(a);
-  } else ctx.rotate(player.dir > 0 ? 0.7 : Math.PI - 0.7);
-  ctx.fillStyle = '#dfe7ee'; ctx.beginPath(); ctx.moveTo(10, -3); ctx.lineTo(52, 0); ctx.lineTo(10, 4); ctx.closePath(); ctx.fill();
-  ctx.fillStyle = '#8a6a42'; ctx.fillRect(-8, -3, 18, 6); circle(-10, 0, 4, '#e8b64c');
-  ctx.restore();
-  // carried lantern glow marker
-  circle(x - player.dir * 20, baseY + 16, 5 + Math.sin(t * 6) * 0.8, '#ffd97a');
+  // The blade rests at the hip and sweeps a bright arc while swinging.
+  const shoulderY = hero.riding ? y - 74 : y - 42;
+  brush.save();
+  brush.translate(x + hero.facing * 16, shoulderY);
+  if (hero.swingTimer > 0) {
+    const progress = 1 - hero.swingTimer / 0.32;
+    const bladeAngle = hero.aim - 1.5 + progress * 3;
+    brush.strokeStyle = 'rgba(255,255,255,0.75)';
+    brush.lineWidth = 10;
+    brush.lineCap = 'round';
+    brush.beginPath();
+    brush.arc(-hero.facing * 16, 0, 74, hero.aim - 1.5, bladeAngle);
+    brush.stroke();
+    brush.rotate(bladeAngle);
+  } else {
+    brush.rotate(hero.facing > 0 ? 0.7 : Math.PI - 0.7);
+  }
+  brush.fillStyle = '#dfe7ee';
+  brush.beginPath();
+  brush.moveTo(10, -3); brush.lineTo(52, 0); brush.lineTo(10, 4);
+  brush.closePath(); brush.fill();
+  brush.fillStyle = '#8a6a42';
+  brush.fillRect(-8, -3, 18, 6);
+  disc(-10, 0, 4, '#e8b64c');
+  brush.restore();
+  // The keeper's own lantern, always lit.
+  disc(x - hero.facing * 20, shoulderY + 16, 5 + Math.sin(now * 6) * 0.8, '#ffd97a');
 }
-function drawEnemy(e, t) {
-  const x = sx(e.x), y = sy(e.y), flash = e.hitT > 0;
-  shadow(x, y + 4, 24);
-  if (e.kind === 'slime') {
-    const sq = 1 + Math.sin(t * 7 + e.homeX) * 0.14;
-    ctx.fillStyle = flash ? '#ffffff' : e.color;
-    ctx.beginPath(); ctx.ellipse(x, y - 14, 27 * sq, 22 / sq, 0, 0, 6.29); ctx.fill();
-    ctx.fillStyle = 'rgba(255,255,255,0.4)'; ellipse(x - 9, y - 26, 10, 6, 'rgba(255,255,255,0.45)');
-    circle(x - 8, y - 16, 3.4, '#17301f'); circle(x + 8, y - 16, 3.4, '#17301f');
-    ctx.strokeStyle = '#17301f'; ctx.lineWidth = 2.4; ctx.beginPath(); ctx.arc(x, y - 9, 6, 0.3, 2.8); ctx.stroke();
-  } else if (e.kind === 'wolf') {
-    const dir = e.vx < 0 ? -1 : 1, run = Math.sin(t * 13 + e.homeY) * 10;
-    ctx.save(); ctx.translate(x, y); ctx.scale(dir, 1);
-    ctx.strokeStyle = flash ? '#fff' : '#5d6577'; ctx.lineWidth = 7; ctx.lineCap = 'round';
-    ctx.beginPath(); ctx.moveTo(-18, -8); ctx.lineTo(-22 + run, 8); ctx.moveTo(18, -8); ctx.lineTo(22 - run, 8); ctx.stroke();
-    ellipse(0, -20, 34, 17, flash ? '#ffffff' : e.color);
-    ellipse(34, -32, 17, 11, flash ? '#ffffff' : '#8a93a6');
-    ctx.fillStyle = flash ? '#fff' : '#5d6577';
-    ctx.beginPath(); ctx.moveTo(24, -40); ctx.lineTo(28, -54); ctx.lineTo(34, -40); ctx.closePath(); ctx.fill();
-    ctx.beginPath(); ctx.moveTo(-32, -28); ctx.quadraticCurveTo(-52, -20, -48, -2); ctx.lineTo(-34, -14); ctx.closePath(); ctx.fill();
-    circle(40, -34, 2.6, '#c94f4f'); ellipse(50, -28, 6, 4, '#3a3f4a');
-    ctx.restore();
-  } else if (e.kind === 'skeleton') {
-    const c = flash ? '#ffffff' : e.color;
-    ctx.strokeStyle = c; ctx.lineWidth = 6; ctx.lineCap = 'round';
-    const ls = Math.sin(t * 8 + e.homeX) * 8;
-    ctx.beginPath(); ctx.moveTo(x - 4, y - 24); ctx.lineTo(x - 6 + ls, y); ctx.moveTo(x + 5, y - 24); ctx.lineTo(x + 7 - ls, y); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(x, y - 58); ctx.lineTo(x, y - 24); ctx.stroke();
-    for (let i = 0; i < 3; i++) { ctx.beginPath(); ctx.arc(x, y - 52 + i * 9, 13, 0.25, Math.PI - 0.25); ctx.stroke(); }
-    ctx.beginPath(); ctx.moveTo(x + 8, y - 52); ctx.lineTo(x + 26, y - 34); ctx.stroke();
-    circle(x, y - 72, 15, c);
-    circle(x - 6, y - 74, 4, '#221d18'); circle(x + 6, y - 74, 4, '#221d18');
-    circle(x - 6, y - 74, 1.8, '#8ad8ff'); circle(x + 6, y - 74, 1.8, '#8ad8ff');
-    ctx.fillStyle = '#221d18'; for (let i = -1; i <= 1; i++) ctx.fillRect(x + i * 6 - 1.6, y - 62, 3.2, 6);
-    ctx.strokeStyle = '#c8ccd4'; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(x + 26, y - 34); ctx.lineTo(x + 48, y - 52); ctx.stroke();
+
+function paintFoe(foe, now) {
+  const x = sx(foe.x);
+  const y = sy(foe.y);
+  const flash = foe.flinch > 0;
+  groundShadow(x, y + 4, 24);
+  if (foe.kind === 'slime') {
+    const squash = 1 + Math.sin(now * 7 + foe.homeX) * 0.14;
+    brush.fillStyle = flash ? '#ffffff' : foe.colour;
+    brush.beginPath();
+    brush.ellipse(x, y - 14, 27 * squash, 22 / squash, 0, 0, TAU);
+    brush.fill();
+    oval(x - 9, y - 26, 10, 6, 'rgba(255,255,255,0.45)');
+    disc(x - 8, y - 16, 3.4, '#17301f');
+    disc(x + 8, y - 16, 3.4, '#17301f');
+    brush.strokeStyle = '#17301f';
+    brush.lineWidth = 2.4;
+    brush.beginPath();
+    brush.arc(x, y - 9, 6, 0.3, 2.8);
+    brush.stroke();
+  } else if (foe.kind === 'wolf') {
+    const facing = foe.vx < 0 ? -1 : 1;
+    const runCycle = Math.sin(now * 13 + foe.homeY) * 10;
+    brush.save();
+    brush.translate(x, y);
+    brush.scale(facing, 1);
+    brush.strokeStyle = flash ? '#fff' : '#5d6577';
+    brush.lineWidth = 7;
+    brush.lineCap = 'round';
+    brush.beginPath();
+    brush.moveTo(-18, -8); brush.lineTo(-22 + runCycle, 8);
+    brush.moveTo(18, -8); brush.lineTo(22 - runCycle, 8);
+    brush.stroke();
+    oval(0, -20, 34, 17, flash ? '#ffffff' : foe.colour);
+    oval(34, -32, 17, 11, flash ? '#ffffff' : '#8a93a6');
+    brush.fillStyle = flash ? '#fff' : '#5d6577';
+    brush.beginPath();
+    brush.moveTo(24, -40); brush.lineTo(28, -54); brush.lineTo(34, -40);
+    brush.closePath(); brush.fill();
+    brush.beginPath();
+    brush.moveTo(-32, -28);
+    brush.quadraticCurveTo(-52, -20, -48, -2);
+    brush.lineTo(-34, -14);
+    brush.closePath(); brush.fill();
+    disc(40, -34, 2.6, '#c94f4f');
+    oval(50, -28, 6, 4, '#3a3f4a');
+    brush.restore();
+  } else if (foe.kind === 'skeleton') {
+    const bone = flash ? '#ffffff' : foe.colour;
+    const legSwing = Math.sin(now * 8 + foe.homeX) * 8;
+    brush.strokeStyle = bone;
+    brush.lineWidth = 6;
+    brush.lineCap = 'round';
+    brush.beginPath();
+    brush.moveTo(x - 4, y - 24); brush.lineTo(x - 6 + legSwing, y);
+    brush.moveTo(x + 5, y - 24); brush.lineTo(x + 7 - legSwing, y);
+    brush.moveTo(x, y - 58); brush.lineTo(x, y - 24);
+    brush.stroke();
+    for (let rib = 0; rib < 3; rib++) {
+      brush.beginPath();
+      brush.arc(x, y - 52 + rib * 9, 13, 0.25, Math.PI - 0.25);
+      brush.stroke();
+    }
+    brush.beginPath();
+    brush.moveTo(x + 8, y - 52); brush.lineTo(x + 26, y - 34);
+    brush.stroke();
+    disc(x, y - 72, 15, bone);
+    disc(x - 6, y - 74, 4, '#221d18');
+    disc(x + 6, y - 74, 4, '#221d18');
+    disc(x - 6, y - 74, 1.8, '#8ad8ff');
+    disc(x + 6, y - 74, 1.8, '#8ad8ff');
+    brush.fillStyle = '#221d18';
+    for (let tooth = -1; tooth <= 1; tooth++) brush.fillRect(x + tooth * 6 - 1.6, y - 62, 3.2, 6);
+    brush.strokeStyle = '#c8ccd4';
+    brush.lineWidth = 4;
+    brush.beginPath();
+    brush.moveTo(x + 26, y - 34); brush.lineTo(x + 48, y - 52);
+    brush.stroke();
   } else { // scorpion
-    const dir = e.vx < 0 ? -1 : 1;
-    ctx.save(); ctx.translate(x, y); ctx.scale(dir, 1);
-    ctx.strokeStyle = flash ? '#fff' : '#a86a2c'; ctx.lineWidth = 5; ctx.lineCap = 'round';
-    for (let i = 0; i < 3; i++) { ctx.beginPath(); ctx.moveTo(-8 + i * 10, -8); ctx.lineTo(-16 + i * 12, 6); ctx.stroke(); }
-    ellipse(0, -16, 30, 15, flash ? '#ffffff' : e.color);
-    circle(34, -18, 11, flash ? '#fff' : '#d99a44'); circle(-34, -14, 9, flash ? '#fff' : '#d99a44');
-    ctx.strokeStyle = flash ? '#fff' : '#a86a2c'; ctx.lineWidth = 8;
-    ctx.beginPath(); ctx.moveTo(-26, -22); ctx.quadraticCurveTo(-48, -52, -22, -64); ctx.stroke();
-    ctx.fillStyle = '#7a4a20'; ctx.beginPath(); ctx.moveTo(-22, -64); ctx.lineTo(-12, -78); ctx.lineTo(-8, -60); ctx.closePath(); ctx.fill();
-    circle(6, -20, 2.6, '#2a1a0c');
-    ctx.restore();
+    const facing = foe.vx < 0 ? -1 : 1;
+    brush.save();
+    brush.translate(x, y);
+    brush.scale(facing, 1);
+    brush.strokeStyle = flash ? '#fff' : '#a86a2c';
+    brush.lineWidth = 5;
+    brush.lineCap = 'round';
+    for (let leg = 0; leg < 3; leg++) {
+      brush.beginPath();
+      brush.moveTo(-8 + leg * 10, -8);
+      brush.lineTo(-16 + leg * 12, 6);
+      brush.stroke();
+    }
+    oval(0, -16, 30, 15, flash ? '#ffffff' : foe.colour);
+    disc(34, -18, 11, flash ? '#fff' : '#d99a44');
+    disc(-34, -14, 9, flash ? '#fff' : '#d99a44');
+    brush.strokeStyle = flash ? '#fff' : '#a86a2c';
+    brush.lineWidth = 8;
+    brush.beginPath();
+    brush.moveTo(-26, -22);
+    brush.quadraticCurveTo(-48, -52, -22, -64);
+    brush.stroke();
+    brush.fillStyle = '#7a4a20';
+    brush.beginPath();
+    brush.moveTo(-22, -64); brush.lineTo(-12, -78); brush.lineTo(-8, -60);
+    brush.closePath(); brush.fill();
+    disc(6, -20, 2.6, '#2a1a0c');
+    brush.restore();
   }
-  if (e.hp < e.maxHp) { ctx.fillStyle = 'rgba(20,20,26,0.65)'; rr(x - 24, y - 96, 48, 7, 3); ctx.fill(); ctx.fillStyle = '#ff7a6b'; rr(x - 23, y - 95, 46 * (e.hp / e.maxHp), 5, 2); ctx.fill(); }
+  if (foe.health < foe.maxHealth) {
+    brush.fillStyle = 'rgba(20,20,26,0.65)';
+    roundedRect(x - 24, y - 96, 48, 7, 3);
+    brush.fill();
+    brush.fillStyle = '#ff7a6b';
+    roundedRect(x - 23, y - 95, 46 * (foe.health / foe.maxHealth), 5, 2);
+    brush.fill();
+  }
 }
-function drawCritter(c, t) {
-  const x = sx(c.x), y = sy(c.y);
-  if (c.kind === 'bird') { const flap = Math.sin(t * 16 + c.x) * 8; ctx.strokeStyle = '#3a4a5e'; ctx.lineWidth = 3.4; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(x - 15, y - flap); ctx.quadraticCurveTo(x, y + 4, x, y); ctx.quadraticCurveTo(x, y + 4, x + 15, y - flap); ctx.stroke(); return; }
-  shadow(x, y + 3, 15);
-  const col = c.kind === 'deer' ? '#b58552' : c.kind === 'fox' ? '#d97a3c' : '#e8e2d6';
-  ellipse(x, y - 12, c.kind === 'rabbit' ? 14 : 22, c.kind === 'rabbit' ? 10 : 13, col);
-  circle(x + 16, y - 20, 9, col);
-  if (c.kind === 'rabbit') { ctx.fillStyle = col; ellipse(x + 13, y - 36, 4, 12, col); ellipse(x + 20, y - 36, 4, 12, col); }
-  if (c.kind === 'deer') { ctx.strokeStyle = '#7a5a38'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x + 14, y - 28); ctx.lineTo(x + 8, y - 44); ctx.moveTo(x + 20, y - 28); ctx.lineTo(x + 28, y - 42); ctx.stroke(); }
-  circle(x + 19, y - 21, 1.8, '#241a12');
+
+function paintWildlife(critter, now) {
+  const x = sx(critter.x);
+  const y = sy(critter.y);
+  if (critter.kind === 'bird') {
+    const flap = Math.sin(now * 16 + critter.x) * 8;
+    brush.strokeStyle = '#3a4a5e';
+    brush.lineWidth = 3.4;
+    brush.lineCap = 'round';
+    brush.beginPath();
+    brush.moveTo(x - 15, y - flap);
+    brush.quadraticCurveTo(x, y + 4, x, y);
+    brush.quadraticCurveTo(x, y + 4, x + 15, y - flap);
+    brush.stroke();
+    return;
+  }
+  groundShadow(x, y + 3, 15);
+  const coat = critter.kind === 'deer' ? '#b58552' : critter.kind === 'fox' ? '#d97a3c' : '#e8e2d6';
+  const isRabbit = critter.kind === 'rabbit';
+  oval(x, y - 12, isRabbit ? 14 : 22, isRabbit ? 10 : 13, coat);
+  disc(x + 16, y - 20, 9, coat);
+  if (isRabbit) {
+    oval(x + 13, y - 36, 4, 12, coat);
+    oval(x + 20, y - 36, 4, 12, coat);
+  }
+  if (critter.kind === 'deer') {
+    brush.strokeStyle = '#7a5a38';
+    brush.lineWidth = 3;
+    brush.beginPath();
+    brush.moveTo(x + 14, y - 28); brush.lineTo(x + 8, y - 44);
+    brush.moveTo(x + 20, y - 28); brush.lineTo(x + 28, y - 42);
+    brush.stroke();
+  }
+  disc(x + 19, y - 21, 1.8, '#241a12');
 }
-function drawBeacon(b, t) {
-  const x = sx(b.x), y = sy(b.y);
-  shadow(x, y + 10, 52);
-  ctx.fillStyle = '#8d99a8'; ctx.beginPath(); ctx.moveTo(x - 40, y + 12); ctx.lineTo(x - 22, y - 96); ctx.lineTo(x + 22, y - 96); ctx.lineTo(x + 40, y + 12); ctx.closePath(); ctx.fill();
-  ctx.fillStyle = '#aeb8c4'; ctx.beginPath(); ctx.moveTo(x - 22, y - 96); ctx.lineTo(x + 22, y - 96); ctx.lineTo(x + 30, y + 12); ctx.lineTo(x, y + 12); ctx.closePath(); ctx.fill();
-  ctx.strokeStyle = 'rgba(70,84,100,0.5)'; ctx.lineWidth = 3;
-  for (const yy of [-64, -32, 0]) { ctx.beginPath(); ctx.moveTo(x - 34, y + yy); ctx.lineTo(x + 34, y + yy); ctx.stroke(); }
-  ctx.fillStyle = '#5e4630'; rr(x - 30, y - 122, 60, 30, 7); ctx.fill();
-  if (b.lit) {
-    const fl = 1 + Math.sin(t * 9 + b.x) * 0.14;
-    const g = ctx.createRadialGradient(x, y - 132, 4, x, y - 132, 120);
-    g.addColorStop(0, 'rgba(255,217,122,0.75)'); g.addColorStop(1, 'rgba(255,217,122,0)');
-    circle(x, y - 132, 120, g);
-    ctx.fillStyle = '#ff9e3c'; ctx.beginPath(); ctx.moveTo(x - 17, y - 118); ctx.quadraticCurveTo(x - 20, y - 156 * fl, x, y - 178 * fl); ctx.quadraticCurveTo(x + 20, y - 156 * fl, x + 17, y - 118); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = '#ffd97a'; ctx.beginPath(); ctx.moveTo(x - 9, y - 118); ctx.quadraticCurveTo(x - 9, y - 142 * fl, x, y - 156 * fl); ctx.quadraticCurveTo(x + 9, y - 142 * fl, x + 9, y - 118); ctx.closePath(); ctx.fill();
-    if (rng() < 0.25) particles.push({ x: b.x + rand(-12, 12), y: b.y - 150, vx: rand(-16, 16), vy: rand(-90, -50), t: 0, life: rand(0.7, 1.4), color: '#ffb340', r: rand(2, 4) });
+
+function paintBeaconTower(tower, now) {
+  const x = sx(tower.x);
+  const y = sy(tower.y);
+  groundShadow(x, y + 10, 52);
+  brush.fillStyle = '#8d99a8';
+  brush.beginPath();
+  brush.moveTo(x - 40, y + 12); brush.lineTo(x - 22, y - 96);
+  brush.lineTo(x + 22, y - 96); brush.lineTo(x + 40, y + 12);
+  brush.closePath(); brush.fill();
+  brush.fillStyle = '#aeb8c4';
+  brush.beginPath();
+  brush.moveTo(x - 22, y - 96); brush.lineTo(x + 22, y - 96);
+  brush.lineTo(x + 30, y + 12); brush.lineTo(x, y + 12);
+  brush.closePath(); brush.fill();
+  brush.strokeStyle = 'rgba(70,84,100,0.5)';
+  brush.lineWidth = 3;
+  for (const seamY of [-64, -32, 0]) {
+    brush.beginPath();
+    brush.moveTo(x - 34, y + seamY);
+    brush.lineTo(x + 34, y + seamY);
+    brush.stroke();
+  }
+  brush.fillStyle = '#5e4630';
+  roundedRect(x - 30, y - 122, 60, 30, 7);
+  brush.fill();
+  if (tower.lit) {
+    // A pillar of light so a lit beacon can be spotted across the vale.
+    const beam = brush.createLinearGradient(x, y - 470, x, y - 120);
+    beam.addColorStop(0, 'rgba(255,217,122,0)');
+    beam.addColorStop(1, 'rgba(255,190,90,0.30)');
+    brush.fillStyle = beam;
+    brush.beginPath();
+    brush.moveTo(x - 13, y - 122);
+    brush.lineTo(x - 34, y - 470);
+    brush.lineTo(x + 34, y - 470);
+    brush.lineTo(x + 13, y - 122);
+    brush.closePath();
+    brush.fill();
+    const flamePulse = 1 + Math.sin(now * 9 + tower.x) * 0.14;
+    const halo = brush.createRadialGradient(x, y - 132, 4, x, y - 132, 120);
+    halo.addColorStop(0, 'rgba(255,217,122,0.75)');
+    halo.addColorStop(1, 'rgba(255,217,122,0)');
+    disc(x, y - 132, 120, halo);
+    brush.fillStyle = '#ff9e3c';
+    brush.beginPath();
+    brush.moveTo(x - 17, y - 118);
+    brush.quadraticCurveTo(x - 20, y - 156 * flamePulse, x, y - 178 * flamePulse);
+    brush.quadraticCurveTo(x + 20, y - 156 * flamePulse, x + 17, y - 118);
+    brush.closePath(); brush.fill();
+    brush.fillStyle = '#ffd97a';
+    brush.beginPath();
+    brush.moveTo(x - 9, y - 118);
+    brush.quadraticCurveTo(x - 9, y - 142 * flamePulse, x, y - 156 * flamePulse);
+    brush.quadraticCurveTo(x + 9, y - 142 * flamePulse, x + 9, y - 118);
+    brush.closePath(); brush.fill();
+    if (dice() < 0.25) {
+      sparks.push({
+        x: tower.x + between(-12, 12), y: tower.y - 150,
+        vx: between(-16, 16), vy: between(-90, -50),
+        age: 0, life: between(0.7, 1.4), colour: '#ffb340', radius: between(2, 4), dusty: false,
+      });
+    }
   } else {
-    ctx.fillStyle = '#4a4238'; ellipse(x, y - 116, 20, 8, '#4a4238');
-    circle(x, y - 140 + Math.sin(t * 2.4 + b.x) * 4, 6, 'rgba(255,217,122,0.55)');
+    oval(x, y - 116, 20, 8, '#4a4238');
+    disc(x, y - 140 + Math.sin(now * 2.4 + tower.x) * 4, 6, 'rgba(255,217,122,0.55)');
   }
-  ctx.font = '700 14px Georgia, serif'; ctx.textAlign = 'center';
-  const label = `${b.lit ? '✦' : '◇'} ${b.name}`, w = ctx.measureText(label).width + 18;
-  ctx.fillStyle = 'rgba(24,28,38,0.72)'; rr(x - w / 2, y + 20, w, 22, 11); ctx.fill();
-  ctx.fillStyle = b.lit ? '#ffd97a' : '#d8e2ee'; ctx.fillText(label, x, y + 35);
-}
-function drawShard(s, t) {
-  const x = sx(s.x), y = sy(s.y) - 26 + Math.sin(t * 2.6 + s.bob) * 7;
-  const g = ctx.createRadialGradient(x, y, 2, x, y, 56);
-  g.addColorStop(0, 'rgba(255,217,122,0.8)'); g.addColorStop(1, 'rgba(255,217,122,0)');
-  circle(x, y, 56, g);
-  ctx.save(); ctx.translate(x, y); ctx.rotate(Math.sin(t * 1.8 + s.bob) * 0.24);
-  ctx.fillStyle = '#ffd97a'; ctx.beginPath(); ctx.moveTo(0, -26); ctx.lineTo(15, 0); ctx.lineTo(0, 26); ctx.lineTo(-15, 0); ctx.closePath(); ctx.fill();
-  ctx.fillStyle = '#fff3c8'; ctx.beginPath(); ctx.moveTo(0, -26); ctx.lineTo(15, 0); ctx.lineTo(0, 4); ctx.closePath(); ctx.fill();
-  ctx.strokeStyle = '#c98a2c'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(0, -26); ctx.lineTo(15, 0); ctx.lineTo(0, 26); ctx.lineTo(-15, 0); ctx.closePath(); ctx.stroke();
-  ctx.restore();
-  ctx.strokeStyle = 'rgba(255,243,200,0.8)'; ctx.lineWidth = 2.4;
-  for (let i = 0; i < 4; i++) { const a = t * 1.6 + i * 1.57 + s.bob; const px = x + Math.cos(a) * 34, py = y + Math.sin(a) * 16; ctx.beginPath(); ctx.moveTo(px - 5, py); ctx.lineTo(px + 5, py); ctx.moveTo(px, py - 5); ctx.lineTo(px, py + 5); ctx.stroke(); }
+  brush.font = '700 14px Georgia, serif';
+  brush.textAlign = 'center';
+  const label = `${tower.lit ? '✦' : '◇'} ${tower.label}`;
+  const w = brush.measureText(label).width + 18;
+  brush.fillStyle = 'rgba(24,28,38,0.72)';
+  roundedRect(x - w / 2, y + 20, w, 22, 11);
+  brush.fill();
+  brush.fillStyle = tower.lit ? '#ffd97a' : '#d8e2ee';
+  brush.fillText(label, x, y + 35);
 }
 
-// ---------- atmosphere: day/night, weather ----------
-function darkness() {
-  const t = game.time; // 0.25 dawn, 0.5 noon, 0.78 dusk
+function paintShard(shard, now) {
+  const x = sx(shard.x);
+  const y = sy(shard.y) - 26 + Math.sin(now * 2.6 + shard.phase) * 7;
+  const halo = brush.createRadialGradient(x, y, 2, x, y, 56);
+  halo.addColorStop(0, 'rgba(255,217,122,0.8)');
+  halo.addColorStop(1, 'rgba(255,217,122,0)');
+  disc(x, y, 56, halo);
+  brush.save();
+  brush.translate(x, y);
+  brush.rotate(Math.sin(now * 1.8 + shard.phase) * 0.24);
+  brush.fillStyle = '#ffd97a';
+  brush.beginPath();
+  brush.moveTo(0, -26); brush.lineTo(15, 0); brush.lineTo(0, 26); brush.lineTo(-15, 0);
+  brush.closePath(); brush.fill();
+  brush.fillStyle = '#fff3c8';
+  brush.beginPath();
+  brush.moveTo(0, -26); brush.lineTo(15, 0); brush.lineTo(0, 4);
+  brush.closePath(); brush.fill();
+  brush.strokeStyle = '#c98a2c';
+  brush.lineWidth = 2;
+  brush.beginPath();
+  brush.moveTo(0, -26); brush.lineTo(15, 0); brush.lineTo(0, 26); brush.lineTo(-15, 0);
+  brush.closePath(); brush.stroke();
+  brush.restore();
+  brush.strokeStyle = 'rgba(255,243,200,0.8)';
+  brush.lineWidth = 2.4;
+  for (let sparkle = 0; sparkle < 4; sparkle++) {
+    const angle = now * 1.6 + sparkle * 1.57 + shard.phase;
+    const px = x + Math.cos(angle) * 34;
+    const py = y + Math.sin(angle) * 16;
+    brush.beginPath();
+    brush.moveTo(px - 5, py); brush.lineTo(px + 5, py);
+    brush.moveTo(px, py - 5); brush.lineTo(px, py + 5);
+    brush.stroke();
+  }
+}
+
+// Day/night dimming, lantern glows, weather, and the vignette.
+function nightDepth() {
+  const t = run.clock; // 0.25 dawn, 0.5 noon, 0.78 dusk
   if (t > 0.3 && t < 0.72) return 0;
-  if (t >= 0.72 && t < 0.82) return (t - 0.72) / 0.1 * 0.52;
+  if (t >= 0.72 && t < 0.82) return ((t - 0.72) / 0.1) * 0.52;
   if (t >= 0.82 || t < 0.18) return 0.52;
-  return (0.3 - t) / 0.12 * 0.52;
+  return ((0.3 - t) / 0.12) * 0.52;
 }
-function drawAtmosphere(t) {
-  const d = darkness();
-  if (d > 0.01) {
-    ctx.fillStyle = `rgba(16,22,52,${d})`; ctx.fillRect(0, 0, VW, VH);
-    // warm glows punch through the dark: lamps, beacons, player lantern, windows
-    ctx.save(); ctx.globalCompositeOperation = 'lighter';
-    const glow = (x, y, r, a) => { if (!onScreen(x, y, r)) return; const g = ctx.createRadialGradient(sx(x), sy(y), 2, sx(x), sy(y), r); g.addColorStop(0, `rgba(255,190,90,${a})`); g.addColorStop(1, 'rgba(255,190,90,0)'); circle(sx(x), sy(y), r, g); };
-    for (const o of decor) if (o.kind === 'lamp') glow(o.x, o.y - 65, 105, 0.34 * (d / 0.52));
-    for (const b of BEACONS) if (b.lit) glow(b.x, b.y - 135, 300, 0.4 * (d / 0.52));
-    glow(player.x, player.y - 30, 190, 0.36 * (d / 0.52));
-    glow(950, 2650, 330, 0.22 * (d / 0.52));
-    ctx.restore();
-    // stars + moon
-    if (d > 0.3) {
-      for (let i = 0; i < 90; i++) { const x = hash2(i, 41) * VW, y = hash2(i, 43) * VH * 0.7; circle(x, y, hash2(i, 47) * 1.7 + 0.5, `rgba(255,255,240,${0.5 + Math.sin(t * 3 + i) * 0.3})`); }
-      circle(VW - 130, 92, 30, '#f4ecd8'); circle(VW - 142, 84, 26, 'rgba(16,22,52,0.55)');
+function paintAtmosphere(now) {
+  const depth = nightDepth();
+  // Golden-hour wash at dawn and dusk, before the night dimming takes over.
+  const dawnGlow = Math.max(0, 1 - Math.abs(run.clock - 0.27) / 0.07);
+  const duskGlow = Math.max(0, 1 - Math.abs(run.clock - 0.75) / 0.07);
+  const golden = Math.max(dawnGlow, duskGlow);
+  if (golden > 0.02) {
+    const wash = brush.createLinearGradient(0, 0, 0, view.h);
+    wash.addColorStop(0, `rgba(255,150,80,${0.16 * golden})`);
+    wash.addColorStop(1, `rgba(255,110,90,${0.07 * golden})`);
+    brush.fillStyle = wash;
+    brush.fillRect(0, 0, view.w, view.h);
+  }
+  if (depth > 0.01) {
+    brush.fillStyle = `rgba(16,22,52,${depth})`;
+    brush.fillRect(0, 0, view.w, view.h);
+    // Warm glows punch through the dark: lamps, beacons, the hero's lantern.
+    brush.save();
+    brush.globalCompositeOperation = 'lighter';
+    const glowAt = (x, y, radius, alpha) => {
+      if (!inView(x, y, radius)) return;
+      const gradient = brush.createRadialGradient(sx(x), sy(y), 2, sx(x), sy(y), radius);
+      gradient.addColorStop(0, `rgba(255,190,90,${alpha})`);
+      gradient.addColorStop(1, 'rgba(255,190,90,0)');
+      disc(sx(x), sy(y), radius, gradient);
+    };
+    const strength = depth / 0.52;
+    for (const item of flora) if (item.kind === 'lamp') glowAt(item.x, item.y - 65, 105, 0.34 * strength);
+    for (const tower of beaconTowers) if (tower.lit) glowAt(tower.x, tower.y - 135, 300, 0.4 * strength);
+    glowAt(hero.x, hero.y - 30, 190, 0.36 * strength);
+    glowAt(950, 2650, 330, 0.22 * strength);
+    brush.restore();
+    if (depth > 0.3) {
+      for (let star = 0; star < 90; star++) {
+        const x = cellHash(star, 41) * view.w;
+        const y = cellHash(star, 43) * view.h * 0.7;
+        disc(x, y, cellHash(star, 47) * 1.7 + 0.5, `rgba(255,255,240,${0.5 + Math.sin(now * 3 + star) * 0.3})`);
+      }
+      disc(view.w - 130, 92, 30, '#f4ecd8');
+      disc(view.w - 142, 84, 26, 'rgba(16,22,52,0.55)');
     }
-  } else if (game.time > 0.68 && game.time < 0.8) { // dusk wash
-    ctx.fillStyle = 'rgba(255,140,70,0.13)'; ctx.fillRect(0, 0, VW, VH);
   }
-  if (game.weather === 'rain') {
-    ctx.strokeStyle = 'rgba(190,220,255,0.55)'; ctx.lineWidth = 2; ctx.beginPath();
-    for (let i = 0; i < 130; i++) { const x = (hash2(i, Math.floor(t * 2)) * (VW + 200) + t * 260) % (VW + 200) - 100, y = (hash2(i, 9) * VH + t * 780) % VH; ctx.moveTo(x, y); ctx.lineTo(x - 7, y + 24); }
-    ctx.stroke();
-    ctx.fillStyle = 'rgba(70,90,120,0.16)'; ctx.fillRect(0, 0, VW, VH);
-  } else if (game.weather === 'mist') {
-    for (let i = 0; i < 12; i++) { const x = ((hash2(i, 5) * (VW + 600) + t * 26) % (VW + 600)) - 300, y = hash2(i, 6) * VH; ellipse(x, y, 260, 44, 'rgba(235,242,248,0.16)'); }
-  } else if (game.weather === 'fireflies' || d > 0.25) {
-    for (let i = 0; i < 42; i++) {
-      const x = (hash2(i, 21) * VW + Math.sin(t * 0.7 + i * 2.4) * 46 + VW) % VW, y = (hash2(i, 23) * VH + Math.cos(t * 0.9 + i * 1.7) * 34 + VH) % VH;
-      circle(x, y, 2.4 + Math.sin(t * 4 + i) * 1.1, 'rgba(255,240,160,0.85)');
+  if (run.sky === 'rain') {
+    brush.strokeStyle = 'rgba(190,220,255,0.55)';
+    brush.lineWidth = 2;
+    brush.beginPath();
+    for (let drop = 0; drop < 130; drop++) {
+      const x = ((cellHash(drop, Math.floor(now * 2)) * (view.w + 200) + now * 260) % (view.w + 200)) - 100;
+      const y = (cellHash(drop, 9) * view.h + now * 780) % view.h;
+      brush.moveTo(x, y);
+      brush.lineTo(x - 7, y + 24);
+    }
+    brush.stroke();
+    // Rain rings where drops land.
+    brush.strokeStyle = 'rgba(210,235,255,0.4)';
+    brush.lineWidth = 1.6;
+    for (let ring = 0; ring < 26; ring++) {
+      const x = cellHash(ring, 31) * view.w;
+      const y = cellHash(ring, 37) * view.h;
+      const grow = ((now * 1.4 + cellHash(ring, 39)) % 1) * 13 + 3;
+      brush.beginPath();
+      brush.ellipse(x, y, grow, grow * 0.36, 0, 0, TAU);
+      brush.stroke();
+    }
+    brush.fillStyle = 'rgba(70,90,120,0.16)';
+    brush.fillRect(0, 0, view.w, view.h);
+  } else if (run.sky === 'mist') {
+    for (let bank = 0; bank < 12; bank++) {
+      const x = ((cellHash(bank, 5) * (view.w + 600) + now * 26) % (view.w + 600)) - 300;
+      const y = cellHash(bank, 6) * view.h;
+      oval(x, y, 260, 44, 'rgba(235,242,248,0.16)');
+    }
+  } else if (run.sky === 'fireflies' || depth > 0.25) {
+    for (let fly = 0; fly < 42; fly++) {
+      const x = (cellHash(fly, 21) * view.w + Math.sin(now * 0.7 + fly * 2.4) * 46 + view.w) % view.w;
+      const y = (cellHash(fly, 23) * view.h + Math.cos(now * 0.9 + fly * 1.7) * 34 + view.h) % view.h;
+      disc(x, y, 2.4 + Math.sin(now * 4 + fly) * 1.1, 'rgba(255,240,160,0.85)');
     }
   }
-  // soft vignette
-  const vg = ctx.createRadialGradient(VW / 2, VH / 2, Math.min(VW, VH) * 0.42, VW / 2, VH / 2, Math.max(VW, VH) * 0.78);
-  vg.addColorStop(0, 'rgba(10,16,26,0)'); vg.addColorStop(1, 'rgba(10,16,26,0.30)');
-  ctx.fillStyle = vg; ctx.fillRect(0, 0, VW, VH);
-  if (player.hurtT > 0.55) { ctx.fillStyle = `rgba(200,40,40,${(player.hurtT - 0.55) * 0.5})`; ctx.fillRect(0, 0, VW, VH); }
+  const vignette = brush.createRadialGradient(
+    view.w / 2, view.h / 2, Math.min(view.w, view.h) * 0.42,
+    view.w / 2, view.h / 2, Math.max(view.w, view.h) * 0.78,
+  );
+  vignette.addColorStop(0, 'rgba(10,16,26,0)');
+  vignette.addColorStop(1, 'rgba(10,16,26,0.30)');
+  brush.fillStyle = vignette;
+  brush.fillRect(0, 0, view.w, view.h);
+  if (hero.hurtTimer > 0.55) {
+    brush.fillStyle = `rgba(200,40,40,${(hero.hurtTimer - 0.55) * 0.5})`;
+    brush.fillRect(0, 0, view.w, view.h);
+  }
 }
 
-// ---------- HUD, minimap, world map ----------
-function panel(x, y, w, h, alpha = 0.78) { ctx.fillStyle = `rgba(18,24,36,${alpha})`; rr(x, y, w, h, 14); ctx.fill(); ctx.strokeStyle = 'rgba(255,217,122,0.45)'; ctx.lineWidth = 1.6; rr(x, y, w, h, 14); ctx.stroke(); }
-function drawMinimap() {
-  const w = 218, h = 160, x = VW - w - 18, y = 18, sc = Math.min(w / WORLD.w, h / WORLD.h);
-  panel(x - 6, y - 6, w + 12, h + 30, 0.72);
-  ctx.save(); rr(x, y, w, h, 10); ctx.clip();
-  ctx.fillStyle = '#5d9c4a'; ctx.fillRect(x, y, w, h);
-  ellipse(x + 4400 * sc, y + 750 * sc, 1050 * sc, 820 * sc, '#eef4fa');
-  ellipse(x + 4400 * sc, y + 3050 * sc, 1080 * sc, 800 * sc, '#eec98a');
-  ellipse(x + 750 * sc, y + 850 * sc, 980 * sc, 760 * sc, 'rgba(46,102,58,0.65)');
-  ctx.strokeStyle = '#d9bd8a'; ctx.lineWidth = 3; ctx.lineJoin = 'round';
-  for (const road of ROADS) { ctx.beginPath(); road.forEach(([px, py], i) => i ? ctx.lineTo(x + px * sc, y + py * sc) : ctx.moveTo(x + px * sc, y + py * sc)); ctx.stroke(); }
-  ctx.strokeStyle = '#4aa3d8'; ctx.lineWidth = 4; ctx.beginPath(); RIVER.forEach(([px, py], i) => i ? ctx.lineTo(x + px * sc, y + py * sc) : ctx.moveTo(x + px * sc, y + py * sc)); ctx.stroke();
-  ellipse(x + LAKE.x * sc, y + LAKE.y * sc, LAKE.rx * sc, LAKE.ry * sc, '#4aa3d8');
-  const obj = objective();
-  if (obj.target) { ctx.strokeStyle = 'rgba(255,217,122,0.95)'; ctx.lineWidth = 2.4; ctx.setLineDash([5, 4]); ctx.beginPath(); ctx.moveTo(x + player.x * sc, y + player.y * sc); ctx.lineTo(x + obj.target.x * sc, y + obj.target.y * sc); ctx.stroke(); ctx.setLineDash([]); }
-  for (const p of PLACES) if (game.discovered.has(p.id)) { ctx.font = '12px Georgia'; ctx.textAlign = 'center'; ctx.fillStyle = '#fff3d6'; ctx.fillText(p.icon, x + p.x * sc, y + p.y * sc + 4); }
-  for (const b of BEACONS) circle(x + b.x * sc, y + b.y * sc, 4.4, b.lit ? '#ffd97a' : '#8d99a8');
-  for (const s of shards) if (!s.taken) circle(x + s.x * sc, y + s.y * sc, 2.6, '#ffe9a8');
-  if (obj.target) { const pu = 6 + Math.sin(performance.now() / 240) * 2; ctx.strokeStyle = '#ffd97a'; ctx.lineWidth = 2.4; ctx.beginPath(); ctx.arc(x + obj.target.x * sc, y + obj.target.y * sc, pu, 0, 6.29); ctx.stroke(); }
-  circle(x + player.x * sc, y + player.y * sc, 5.4, '#ffffff'); circle(x + player.x * sc, y + player.y * sc, 3.6, '#2f7a6e');
-  ctx.restore();
-  ctx.font = '700 13px Georgia, serif'; ctx.textAlign = 'center'; ctx.fillStyle = '#ffe9c8';
-  ctx.fillText('EMBERFALL VALE · M — MAP', x + w / 2, y + h + 19);
+// =========================== 7. interface ==================================
+
+function hudPanel(x, y, w, h, alpha = 0.78) {
+  brush.fillStyle = `rgba(18,24,36,${alpha})`;
+  roundedRect(x, y, w, h, 14);
+  brush.fill();
+  brush.strokeStyle = 'rgba(255,217,122,0.45)';
+  brush.lineWidth = 1.6;
+  roundedRect(x, y, w, h, 14);
+  brush.stroke();
 }
-function drawWorldMap(t) {
-  ctx.fillStyle = 'rgba(10,16,26,0.82)'; ctx.fillRect(0, 0, VW, VH);
-  const mw = Math.min(VW - 90, (VH - 130) * (WORLD.w / WORLD.h)), mh = mw * (WORLD.h / WORLD.w);
-  const x = (VW - mw) / 2, y = (VH - mh) / 2 + 18, sc = mw / WORLD.w;
-  panel(x - 14, y - 52, mw + 28, mh + 86, 0.92);
-  ctx.font = '700 27px Georgia, serif'; ctx.textAlign = 'center'; ctx.fillStyle = '#ffe9c8';
-  ctx.fillText('✦  Map of Emberfall Vale  ✦', VW / 2, y - 18);
-  ctx.save(); rr(x, y, mw, mh, 12); ctx.clip();
-  const g = ctx.createLinearGradient(x, y, x + mw, y + mh); g.addColorStop(0, '#79b657'); g.addColorStop(1, '#5d9c4a');
-  ctx.fillStyle = g; ctx.fillRect(x, y, mw, mh);
-  ellipse(x + 750 * sc, y + 850 * sc, 980 * sc, 760 * sc, 'rgba(46,102,58,0.6)');
-  ellipse(x + 4400 * sc, y + 750 * sc, 1050 * sc, 820 * sc, '#eef4fa');
-  ellipse(x + 4400 * sc, y + 3050 * sc, 1080 * sc, 800 * sc, '#eec98a');
-  ellipse(x + 1500 * sc, y + 3500 * sc, 1700 * sc, 520 * sc, 'rgba(240,220,170,0.9)');
-  ctx.strokeStyle = '#d9bd8a'; ctx.lineWidth = 7; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
-  for (const road of ROADS) { ctx.beginPath(); road.forEach(([px, py], i) => i ? ctx.lineTo(x + px * sc, y + py * sc) : ctx.moveTo(x + px * sc, y + py * sc)); ctx.stroke(); }
-  ctx.strokeStyle = '#4aa3d8'; ctx.lineWidth = 9; ctx.beginPath(); RIVER.forEach(([px, py], i) => i ? ctx.lineTo(x + px * sc, y + py * sc) : ctx.moveTo(x + px * sc, y + py * sc)); ctx.stroke();
-  ellipse(x + LAKE.x * sc, y + LAKE.y * sc, LAKE.rx * sc, LAKE.ry * sc, '#4aa3d8');
-  const obj = objective();
-  if (obj.target) {
-    ctx.strokeStyle = '#ffcf5e'; ctx.lineWidth = 4; ctx.setLineDash([11, 8]); ctx.lineDashOffset = -t * 34;
-    ctx.beginPath(); ctx.moveTo(x + player.x * sc, y + player.y * sc);
-    ctx.quadraticCurveTo(x + (player.x + obj.target.x) / 2 * sc, y + (Math.min(player.y, obj.target.y) - 260) * sc, x + obj.target.x * sc, y + obj.target.y * sc);
-    ctx.stroke(); ctx.setLineDash([]);
+function wrapWords(text, x, y, maxWidth, lineHeight) {
+  const words = text.split(' ');
+  let line = '';
+  let cursorY = y;
+  for (const word of words) {
+    const trial = line ? `${line} ${word}` : word;
+    if (brush.measureText(trial).width > maxWidth && line) {
+      brush.fillText(line, x, cursorY);
+      line = word;
+      cursorY += lineHeight;
+    } else {
+      line = trial;
+    }
   }
-  for (const b of BEACONS) { circle(x + b.x * sc, y + b.y * sc, 8, b.lit ? '#ffd97a' : '#77828f'); ctx.font = '13px Georgia'; ctx.fillStyle = '#2a2118'; ctx.fillText(b.lit ? '✦' : '◇', x + b.x * sc, y + b.y * sc + 4.5); }
-  for (const s of shards) if (!s.taken) { ctx.save(); ctx.translate(x + s.x * sc, y + s.y * sc); ctx.rotate(0.78); ctx.fillStyle = '#ffd97a'; ctx.fillRect(-4.4, -4.4, 8.8, 8.8); ctx.restore(); }
-  for (const p of PLACES) {
-    const known = game.discovered.has(p.id);
-    circle(x + p.x * sc, y + p.y * sc, 11, known ? 'rgba(24,28,38,0.88)' : 'rgba(24,28,38,0.4)');
-    ctx.font = '14px Georgia'; ctx.fillStyle = '#ffe9c8'; ctx.fillText(known ? p.icon : '?', x + p.x * sc, y + p.y * sc + 5);
-    if (known) { ctx.font = '700 15px Georgia, serif'; const w = ctx.measureText(p.name).width + 14; ctx.fillStyle = 'rgba(24,28,38,0.78)'; rr(x + p.x * sc - w / 2, y + p.y * sc + 14, w, 21, 10); ctx.fill(); ctx.fillStyle = '#fff3d6'; ctx.fillText(p.name, x + p.x * sc, y + p.y * sc + 29); }
-  }
-  if (obj.target) { const pu = 13 + Math.sin(t * 5) * 4; ctx.strokeStyle = '#ffcf5e'; ctx.lineWidth = 3.4; ctx.beginPath(); ctx.arc(x + obj.target.x * sc, y + obj.target.y * sc, pu, 0, 6.29); ctx.stroke(); }
-  circle(x + player.x * sc, y + player.y * sc, 9, '#ffffff'); circle(x + player.x * sc, y + player.y * sc, 6, '#2f7a6e');
-  ctx.font = '700 13px Georgia'; ctx.fillStyle = '#17301f'; ctx.fillText('YOU', x + player.x * sc, y + player.y * sc - 15);
-  ctx.restore();
-  ctx.font = '600 15px Georgia, serif'; ctx.fillStyle = '#d8e2ee';
-  ctx.fillText(`${obj.text}   ·   ✦ beacon   ◆ shard   - - golden route   ·   M / ESC — close`, VW / 2, y + mh + 26);
-}
-function drawHUD(t) {
-  // top-left: hearts, stamina, level, purse
-  panel(18, 18, 318, 104);
-  ctx.textAlign = 'left'; ctx.font = '700 19px Georgia, serif'; ctx.fillStyle = '#ffe9c8';
-  ctx.fillText('✦ Emberfall Vale', 36, 46);
-  ctx.font = '600 14px Georgia, serif'; ctx.fillStyle = '#bcd2e8';
-  ctx.fillText(`Lanternkeeper · Level ${player.level}`, 36, 68);
-  for (let i = 0; i < player.maxHp / 2; i++) {
-    const hx = 40 + i * 26, hy = 92, filled = player.hp >= (i + 1) * 2, half = player.hp === i * 2 + 1;
-    ctx.font = '21px Georgia'; ctx.fillStyle = filled || half ? '#ff7a8a' : 'rgba(255,255,255,0.25)';
-    ctx.fillText(half ? '♥' : '♥', hx - 8, hy + 7);
-    if (half) { ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.fillText('♥', hx + 1, hy + 7); }
-  }
-  ctx.fillStyle = 'rgba(255,255,255,0.18)'; rr(196, 84, 118, 11, 5); ctx.fill();
-  ctx.fillStyle = '#8ad8a8'; rr(196, 84, 118 * (player.stamina / 100), 11, 5); ctx.fill();
-  ctx.font = '600 12px Georgia'; ctx.fillStyle = '#d8e2ee'; ctx.fillText('stamina', 196, 80);
-  // top-centre objective
-  const obj = objective();
-  ctx.font = '700 19px Georgia, serif';
-  const ow = Math.min(VW - 560, ctx.measureText(obj.text).width + 130);
-  if (ow > 240) {
-    panel(VW / 2 - ow / 2, 18, ow, 58);
-    ctx.textAlign = 'center'; ctx.fillStyle = '#ffd97a'; ctx.font = '700 13px Georgia';
-    ctx.fillText('✦  QUEST — THE LANTERN ROAD  ✦', VW / 2, 40);
-    ctx.fillStyle = '#fff6e0'; ctx.font = '700 18px Georgia, serif'; ctx.fillText(obj.text, VW / 2, 64);
-  }
-  // bottom-left inventory chips
-  const chips = [`◆ Shards ${player.shards}`, `✦ Beacons ${BEACONS.filter((b) => b.lit).length}/5`, `● Coins ${player.coins}`, `⚔ Foes felled ${game.kills}`];
-  let cx = 18;
-  ctx.font = '700 15px Georgia, serif';
-  for (const c of chips) { const w = ctx.measureText(c).width + 30; panel(cx, VH - 58, w, 40, 0.72); ctx.fillStyle = '#ffe9c8'; ctx.textAlign = 'center'; ctx.fillText(c, cx + w / 2, VH - 32); cx += w + 10; }
-  // clock + weather, bottom-right
-  const hours = Math.floor(game.time * 24), mins = Math.floor((game.time * 24 - hours) * 60);
-  const clock = `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}`;
-  const wIcon = game.weather === 'rain' ? '☂ rain' : game.weather === 'mist' ? '≈ mist' : game.weather === 'fireflies' ? '✧ fireflies' : darkness() > 0.3 ? '☾ night' : '☀ clear';
-  panel(VW - 196, VH - 58, 178, 40, 0.72);
-  ctx.textAlign = 'center'; ctx.font = '700 15px Georgia, serif'; ctx.fillStyle = '#ffe9c8';
-  ctx.fillText(`${clock} · ${wIcon}`, VW - 107, VH - 32);
-  // controls footer
-  ctx.font = '600 14.5px Georgia, serif'; ctx.fillStyle = 'rgba(240,246,255,0.92)';
-  ctx.shadowColor = 'rgba(0,0,0,0.75)'; ctx.shadowBlur = 5;
-  ctx.fillText('WASD move · SHIFT sprint · SPACE / click sword · E talk & light · F horse · M map · P pause · N sound', VW / 2, VH - 72);
-  ctx.shadowBlur = 0;
-  // interact prompt
-  const it = !game.dialogue && !game.mapOpen ? nearestInteract() : null;
-  if (it) {
-    ctx.font = '700 17px Georgia, serif'; const w = ctx.measureText(it.label).width + 40;
-    panel(VW / 2 - w / 2, VH - 138, w, 42, 0.85);
-    ctx.textAlign = 'center'; ctx.fillStyle = '#fff6e0'; ctx.fillText(it.label, VW / 2, VH - 111);
-  }
-  if (game.toastT > 0 && game.toast) {
-    ctx.font = '700 17px Georgia, serif'; const w = Math.min(VW - 80, ctx.measureText(game.toast).width + 48);
-    panel(VW / 2 - w / 2, 92, w, 44, 0.86);
-    ctx.textAlign = 'center'; ctx.fillStyle = '#fff6e0'; ctx.fillText(game.toast, VW / 2, 120);
-  }
-  if (game.bannerT > 0) {
-    const a = clamp(game.bannerT, 0, 1);
-    ctx.save(); ctx.globalAlpha = a; ctx.textAlign = 'center';
-    ctx.font = '700 46px Georgia, serif'; ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 12;
-    ctx.fillStyle = '#fff3d6'; ctx.fillText(game.banner, VW / 2, VH * 0.24);
-    ctx.font = 'italic 600 19px Georgia, serif'; ctx.fillStyle = '#ffe9a8'; ctx.fillText(game.bannerSub, VW / 2, VH * 0.24 + 36);
-    ctx.restore();
-  }
-  if (game.dialogue) {
-    const d = game.dialogue, w = Math.min(760, VW - 80), x = VW / 2 - w / 2, y = VH - 236;
-    panel(x, y, w, 128, 0.92);
-    drawPerson(x + 58, y + 104, { color: d.npc.color, hat: d.npc.hat, dir: 1, walkT: t * 1.4, scale: 0.92 });
-    ctx.textAlign = 'left'; ctx.font = '700 20px Georgia, serif'; ctx.fillStyle = '#ffd97a';
-    ctx.fillText(`${d.npc.name} · ${d.npc.role}`, x + 112, y + 38);
-    ctx.font = 'italic 600 19px Georgia, serif'; ctx.fillStyle = '#fff6e0';
-    wrapText(`“${d.npc.lines[d.page]}”`, x + 112, y + 70, w - 140, 25);
-    ctx.font = '700 14px Georgia'; ctx.fillStyle = '#bcd2e8'; ctx.textAlign = 'right';
-    ctx.fillText(d.page < d.npc.lines.length - 1 ? 'E — continue ▸' : 'E — farewell ▸', x + w - 22, y + 112);
-  }
-  if (game.paused) overlay('Paused', 'The vale holds its breath.  P — resume · R — restart');
-  if (game.won) {
-    const secs = Math.round((performance.now() - game.startedAt) / 1000);
-    overlay('✦ The Dawn Gate Wakes ✦', `Every beacon burns and the Lantern Road shines end to end.\nLevel ${player.level} · ${game.kills} foes felled · ${player.coins} coins · ${Math.floor(secs / 60)}m ${secs % 60}s\nKeep roaming the vale, or press R to play again.`);
-  }
-}
-function wrapText(text, x, y, maxW, lh) {
-  const words = text.split(' '); let line = '', yy = y;
-  for (const word of words) { const test = line ? `${line} ${word}` : word; if (ctx.measureText(test).width > maxW && line) { ctx.fillText(line, x, yy); line = word; yy += lh; } else line = test; }
-  ctx.fillText(line, x, yy);
-}
-function overlay(title, sub) {
-  ctx.fillStyle = 'rgba(10,16,26,0.62)'; ctx.fillRect(0, 0, VW, VH);
-  ctx.textAlign = 'center'; ctx.font = '700 52px Georgia, serif'; ctx.fillStyle = '#fff3d6';
-  ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 14; ctx.fillText(title, VW / 2, VH * 0.4); ctx.shadowBlur = 0;
-  ctx.font = 'italic 600 20px Georgia, serif'; ctx.fillStyle = '#ffe9a8';
-  sub.split('\n').forEach((line, i) => ctx.fillText(line, VW / 2, VH * 0.4 + 46 + i * 30));
+  brush.fillText(line, x, cursorY);
 }
 
-// ---------- scene ----------
-function drawScene(t) {
-  view.x = cam.x - VW / 2 + (shake ? rand(-shake, shake) : 0);
-  view.y = cam.y - VH / 2 + (shake ? rand(-shake, shake) : 0);
-  drawTerrain(t);
-  // quest route dashes on the ground toward the objective
-  const obj = objective();
-  if (obj.target && !game.mapOpen) {
-    ctx.strokeStyle = 'rgba(255,207,94,0.55)'; ctx.lineWidth = 5; ctx.setLineDash([16, 14]); ctx.lineDashOffset = -t * 60; ctx.lineCap = 'round';
-    ctx.beginPath(); ctx.moveTo(sx(player.x), sy(player.y + 10));
-    ctx.quadraticCurveTo(sx((player.x + obj.target.x) / 2), sy(Math.min(player.y, obj.target.y) - 120), sx(obj.target.x), sy(obj.target.y));
-    ctx.stroke(); ctx.setLineDash([]);
+// Shared cartography for minimap and atlas: biome washes, roads, river,
+// lake, then markers. `project` maps world units to the map's pixels.
+function paintMapBase(x, y, w, h, scale) {
+  const ground = brush.createLinearGradient(x, y, x + w, y + h);
+  ground.addColorStop(0, '#79b657');
+  ground.addColorStop(1, '#5d9c4a');
+  brush.fillStyle = ground;
+  brush.fillRect(x, y, w, h);
+  oval(x + 750 * scale, y + 850 * scale, 980 * scale, 760 * scale, 'rgba(46,102,58,0.6)');
+  oval(x + 4400 * scale, y + 750 * scale, 1050 * scale, 820 * scale, '#eef4fa');
+  oval(x + 4400 * scale, y + 3050 * scale, 1080 * scale, 800 * scale, '#eec98a');
+  oval(x + 1500 * scale, y + 3500 * scale, 1700 * scale, 520 * scale, 'rgba(240,220,170,0.9)');
+  brush.strokeStyle = '#d9bd8a';
+  brush.lineWidth = Math.max(3, scale * 90);
+  brush.lineJoin = 'round';
+  brush.lineCap = 'round';
+  for (const route of LANTERN_ROUTES) {
+    brush.beginPath();
+    route.forEach(([px, py], i) => (i ? brush.lineTo(x + px * scale, y + py * scale) : brush.moveTo(x + px * scale, y + py * scale)));
+    brush.stroke();
   }
-  // y-sorted world: decor, buildings, beacons, shards, people, creatures
-  const drawables = [];
-  for (const o of decor) if (onScreen(o.x, o.y, 220)) drawables.push({ y: o.y, f: () => drawDecor(o, t) });
-  for (const b of buildings) if (onScreen(b.x, b.y, 460)) drawables.push({ y: b.y + (b.h || 0) / 2, f: () => drawBuilding(b, t) });
-  for (const b of BEACONS) if (onScreen(b.x, b.y, 320)) drawables.push({ y: b.y + 12, f: () => drawBeacon(b, t) });
-  for (const s of shards) if (!s.taken && onScreen(s.x, s.y, 160)) drawables.push({ y: s.y, f: () => drawShard(s, t) });
-  for (const d of drops) if (onScreen(d.x, d.y, 80)) drawables.push({ y: d.y, f: () => {
-    const bobY = sy(d.y) - 8 + Math.sin(t * 5 + d.x) * 3;
-    if (d.kind === 'coin') { circle(sx(d.x), bobY, 8, '#ffd97a'); circle(sx(d.x), bobY, 5.4, '#ffb340'); ctx.font = '700 9px Georgia'; ctx.textAlign = 'center'; ctx.fillStyle = '#7a4a20'; ctx.fillText('¢', sx(d.x), bobY + 3.4); }
-    else { ctx.font = '22px Georgia'; ctx.textAlign = 'center'; ctx.fillStyle = '#ff7a8a'; ctx.fillText('♥', sx(d.x), bobY + 7); }
-  } });
-  for (const n of NPCS) if (onScreen(n.x, n.y, 200)) drawables.push({ y: n.y, f: () => {
-    drawPerson(sx(n.x), sy(n.y), { color: n.color, hat: n.hat, dir: n.dir, walkT: t * 1.6 + n.homeX, name: n.name, role: n.role });
-    if (n.name === 'Elder Mira' && game.quest === 0) { const bobY = sy(n.y) - 138 + Math.sin(t * 4) * 6; circle(sx(n.x), bobY, 15, '#ffd97a'); ctx.font = '700 20px Georgia'; ctx.textAlign = 'center'; ctx.fillStyle = '#5e4028'; ctx.fillText('!', sx(n.x), bobY + 7); }
-  } });
-  for (const e of enemies) if (!e.dead && onScreen(e.x, e.y, 200)) drawables.push({ y: e.y, f: () => drawEnemy(e, t) });
-  for (const c of critters) if (onScreen(c.x, c.y, 120)) drawables.push({ y: c.y, f: () => drawCritter(c, t) });
-  if (!player.mounted && onScreen(horse.x, horse.y, 200)) drawables.push({ y: horse.y, f: () => { drawHorse(sx(horse.x), sy(horse.y), horse.dir, horse.gallopT, false); ctx.font = '700 13px Georgia'; ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(24,28,38,0.72)'; rr(sx(horse.x) - 52, sy(horse.y) - 108, 104, 20, 10); ctx.fill(); ctx.fillStyle = '#fff3d6'; ctx.fillText('Bramble · F to ride', sx(horse.x), sy(horse.y) - 94); } });
-  drawables.push({ y: player.y + 2, f: () => drawPlayer(t) });
-  drawables.sort((a, b) => a.y - b.y);
-  for (const d of drawables) d.f();
-  for (const p of particles) circle(sx(p.x), sy(p.y), p.r * (1 - p.t / p.life), p.color);
-  ctx.font = '700 17px Georgia, serif'; ctx.textAlign = 'center';
-  for (const f of floaters) { ctx.globalAlpha = clamp(1.6 - f.t, 0, 1); ctx.fillStyle = f.color; ctx.shadowColor = 'rgba(0,0,0,0.7)'; ctx.shadowBlur = 4; ctx.fillText(f.text, sx(f.x), sy(f.y)); }
-  ctx.globalAlpha = 1; ctx.shadowBlur = 0;
-  drawAtmosphere(t);
-  if (game.mapOpen) drawWorldMap(t);
-  else { drawMinimap(); drawHUD(t); }
+  brush.strokeStyle = '#4aa3d8';
+  brush.lineWidth = Math.max(4, scale * 110);
+  brush.beginPath();
+  RIVER_POINTS.forEach(([px, py], i) => (i ? brush.lineTo(x + px * scale, y + py * scale) : brush.moveTo(x + px * scale, y + py * scale)));
+  brush.stroke();
+  oval(x + LAKE_ELLIPSE.x * scale, y + LAKE_ELLIPSE.y * scale, LAKE_ELLIPSE.rx * scale, LAKE_ELLIPSE.ry * scale, '#4aa3d8');
 }
 
-// ---------- screenshot staging (?shot=…) and main loop ----------
-// Real gameplay states, staged for the entry screenshots: village start, the world
-// map mid-quest, a beacon lit at dusk, and the Dawn Gate finale.
-if (SHOT === 'village') { game.time = 0.36; game.bannerT = 6; }
-if (SHOT === 'map') {
-  game.quest = 2; player.shards = 3; player.level = 4; player.coins = 23; game.kills = 11;
-  shards.slice(0, 9).forEach((s) => { s.taken = true; });
-  BEACONS[0].lit = true; BEACONS[1].lit = true;
-  PLACES.forEach((p) => game.discovered.add(p.id));
-  player.x = 2650; player.y = 2050; horse.x = 2580; horse.y = 2120; game.mapOpen = true; game.bannerT = 0;
+function paintMinimap(now) {
+  const w = 218;
+  const h = 160;
+  const x = view.w - w - 18;
+  const y = 18;
+  const scale = Math.min(w / VALE.width, h / VALE.height);
+  hudPanel(x - 6, y - 6, w + 12, h + 56, 0.72);
+  brush.save();
+  roundedRect(x, y, w, h, 10);
+  brush.clip();
+  paintMapBase(x, y, w, h, scale);
+  const goal = currentGoal();
+  if (goal.target) {
+    brush.strokeStyle = 'rgba(255,217,122,0.95)';
+    brush.lineWidth = 2.4;
+    brush.setLineDash([5, 4]);
+    brush.beginPath();
+    brush.moveTo(x + hero.x * scale, y + hero.y * scale);
+    brush.lineTo(x + goal.target.x * scale, y + goal.target.y * scale);
+    brush.stroke();
+    brush.setLineDash([]);
+  }
+  brush.textAlign = 'center';
+  for (const mark of LANDMARKS) {
+    if (!run.discovered.has(mark.key)) continue;
+    brush.font = '12px Georgia';
+    brush.fillStyle = '#fff3d6';
+    brush.fillText(mark.glyph, x + mark.x * scale, y + mark.y * scale + 4);
+  }
+  for (const tower of beaconTowers) disc(x + tower.x * scale, y + tower.y * scale, 4.4, tower.lit ? '#ffd97a' : '#8d99a8');
+  for (const shard of shardPickups) if (!shard.taken) disc(x + shard.x * scale, y + shard.y * scale, 2.6, '#ffe9a8');
+  if (goal.target) {
+    brush.strokeStyle = '#ffd97a';
+    brush.lineWidth = 2.4;
+    brush.beginPath();
+    brush.arc(x + goal.target.x * scale, y + goal.target.y * scale, 6 + Math.sin(now * 4.2) * 2, 0, TAU);
+    brush.stroke();
+  }
+  disc(x + hero.x * scale, y + hero.y * scale, 5.4, '#ffffff');
+  disc(x + hero.x * scale, y + hero.y * scale, 3.6, '#2f7a6e');
+  brush.restore();
+  // North arrow over the map's top-right corner.
+  brush.fillStyle = '#ffe9c8';
+  brush.beginPath();
+  brush.moveTo(x + w - 8, y + 6);
+  brush.lineTo(x + w - 14, y + 22);
+  brush.lineTo(x + w - 2, y + 22);
+  brush.closePath();
+  brush.fill();
+  brush.font = '700 12px Georgia, serif';
+  brush.textAlign = 'center';
+  brush.fillText('N', x + w - 8, y + 36);
+  brush.font = '700 13px Georgia, serif';
+  brush.fillStyle = '#ffe9c8';
+  brush.fillText('EMBERFALL VALE · M — MAP', x + w / 2, y + h + 19);
+  // Legend so the minimap's dots explain themselves at a glance.
+  brush.font = '600 12px Georgia, serif';
+  brush.fillStyle = '#d8e2ee';
+  brush.fillText('◆ shard   ✦ beacon   ⌂ landmark   - - route', x + w / 2, y + h + 38);
 }
-if (SHOT === 'beacon') {
-  game.quest = 2; player.shards = 2; player.level = 5; player.coins = 31; game.kills = 17;
-  shards.slice(0, 8).forEach((s) => { s.taken = true; });
-  BEACONS[1].lit = true; BEACONS[4].lit = true;
-  player.x = 2090; player.y = 2410; horse.x = 1990; horse.y = 2500; player.dir = -1;
-  game.time = 0.76; game.weather = 'fireflies'; game.banner = 'Lake Miren Beacon'; game.bannerSub = 'Two of five beacons burn — the vale is waking'; game.bannerT = 6;
-  PLACES.forEach((p) => game.discovered.add(p.id));
+
+function paintAtlas(now) {
+  brush.fillStyle = 'rgba(10,16,26,0.82)';
+  brush.fillRect(0, 0, view.w, view.h);
+  const mapW = Math.min(view.w - 90, (view.h - 130) * (VALE.width / VALE.height));
+  const mapH = mapW * (VALE.height / VALE.width);
+  const x = (view.w - mapW) / 2;
+  const y = (view.h - mapH) / 2 + 18;
+  const scale = mapW / VALE.width;
+  hudPanel(x - 14, y - 52, mapW + 28, mapH + 86, 0.92);
+  brush.font = '700 27px Georgia, serif';
+  brush.textAlign = 'center';
+  brush.fillStyle = '#ffe9c8';
+  brush.fillText('✦  Map of Emberfall Vale  ✦', view.w / 2, y - 18);
+  brush.save();
+  roundedRect(x, y, mapW, mapH, 12);
+  brush.clip();
+  paintMapBase(x, y, mapW, mapH, scale);
+  const goal = currentGoal();
+  if (goal.target) {
+    brush.strokeStyle = '#ffcf5e';
+    brush.lineWidth = 4;
+    brush.setLineDash([11, 8]);
+    brush.lineDashOffset = -now * 34;
+    brush.beginPath();
+    brush.moveTo(x + hero.x * scale, y + hero.y * scale);
+    brush.quadraticCurveTo(
+      x + ((hero.x + goal.target.x) / 2) * scale,
+      y + (Math.min(hero.y, goal.target.y) - 260) * scale,
+      x + goal.target.x * scale, y + goal.target.y * scale,
+    );
+    brush.stroke();
+    brush.setLineDash([]);
+  }
+  brush.textAlign = 'center';
+  for (const tower of beaconTowers) {
+    disc(x + tower.x * scale, y + tower.y * scale, 8, tower.lit ? '#ffd97a' : '#77828f');
+    brush.font = '13px Georgia';
+    brush.fillStyle = '#2a2118';
+    brush.fillText(tower.lit ? '✦' : '◇', x + tower.x * scale, y + tower.y * scale + 4.5);
+  }
+  for (const shard of shardPickups) {
+    if (shard.taken) continue;
+    brush.save();
+    brush.translate(x + shard.x * scale, y + shard.y * scale);
+    brush.rotate(0.78);
+    brush.fillStyle = '#ffd97a';
+    brush.fillRect(-4.4, -4.4, 8.8, 8.8);
+    brush.restore();
+  }
+  for (const mark of LANDMARKS) {
+    const known = run.discovered.has(mark.key);
+    disc(x + mark.x * scale, y + mark.y * scale, 11, known ? 'rgba(24,28,38,0.88)' : 'rgba(24,28,38,0.4)');
+    brush.font = '14px Georgia';
+    brush.fillStyle = '#ffe9c8';
+    brush.fillText(known ? mark.glyph : '?', x + mark.x * scale, y + mark.y * scale + 5);
+    if (known) {
+      brush.font = '700 15px Georgia, serif';
+      const labelW = brush.measureText(mark.label).width + 14;
+      brush.fillStyle = 'rgba(24,28,38,0.78)';
+      roundedRect(x + mark.x * scale - labelW / 2, y + mark.y * scale + 14, labelW, 21, 10);
+      brush.fill();
+      brush.fillStyle = '#fff3d6';
+      brush.fillText(mark.label, x + mark.x * scale, y + mark.y * scale + 29);
+    }
+  }
+  if (goal.target) {
+    brush.strokeStyle = '#ffcf5e';
+    brush.lineWidth = 3.4;
+    brush.beginPath();
+    brush.arc(x + goal.target.x * scale, y + goal.target.y * scale, 13 + Math.sin(now * 5) * 4, 0, TAU);
+    brush.stroke();
+  }
+  disc(x + hero.x * scale, y + hero.y * scale, 9, '#ffffff');
+  disc(x + hero.x * scale, y + hero.y * scale, 6, '#2f7a6e');
+  brush.font = '700 13px Georgia';
+  brush.fillStyle = '#17301f';
+  brush.fillText('YOU', x + hero.x * scale, y + hero.y * scale - 15);
+  brush.restore();
+  // Legend card and scale bar inside the atlas frame.
+  const legendX = x + 14;
+  const legendY = y + 14;
+  hudPanel(legendX, legendY, 224, 92, 0.85);
+  brush.textAlign = 'left';
+  brush.font = '700 13px Georgia, serif';
+  brush.fillStyle = '#ffd97a';
+  brush.fillText('LEGEND', legendX + 14, legendY + 22);
+  brush.font = '600 13.5px Georgia, serif';
+  brush.fillStyle = '#fff6e0';
+  const legendRows = [
+    '✦ / ◇  beacon lit / dark',
+    '◆  lantern shard',
+    '⌂ ♣ ≈ ♜ ▲ ☀ ⚓  landmarks',
+    '- -  golden quest route',
+  ];
+  legendRows.forEach((row, i) => brush.fillText(row, legendX + 14, legendY + 42 + i * 15));
+  const scaleBarW = 1000 * scale; // 1000 world units = 100 metres
+  const barX = x + mapW - scaleBarW - 18;
+  const barY = y + mapH - 22;
+  brush.fillStyle = 'rgba(24,28,38,0.78)';
+  roundedRect(barX - 8, barY - 20, scaleBarW + 16, 30, 8);
+  brush.fill();
+  brush.fillStyle = '#ffe9c8';
+  brush.fillRect(barX, barY, scaleBarW / 2, 5);
+  brush.fillStyle = '#8a6a42';
+  brush.fillRect(barX + scaleBarW / 2, barY, scaleBarW / 2, 5);
+  brush.font = '700 11px Georgia, serif';
+  brush.textAlign = 'center';
+  brush.fillStyle = '#ffe9c8';
+  brush.fillText('0        50 m        100 m', barX + scaleBarW / 2, barY - 6);
+  brush.font = '600 15px Georgia, serif';
+  brush.fillStyle = '#d8e2ee';
+  const goalLine = goal.target
+    ? `${goal.headline}   ·   ${goal.targetName} ${metresTo(goal.target)} m   ·   M / ESC — close`
+    : `${goal.headline}   ·   M / ESC — close`;
+  brush.fillText(goalLine, view.w / 2, y + mapH + 26);
 }
-if (SHOT === 'gate') {
-  game.quest = 3; player.level = 7; player.coins = 58; game.kills = 29; player.shards = 1;
-  shards.forEach((s) => { s.taken = true; }); BEACONS.forEach((b) => { b.lit = true; });
-  player.x = 2650; player.y = 960; horse.x = 2540; horse.y = 1010;
-  game.time = 0.8; game.weather = 'fireflies'; game.bannerT = 0; toast('All five beacons burn — wake the Dawn Gate (E)');
-  PLACES.forEach((p) => game.discovered.add(p.id));
+
+// Compass strip: cardinal points slide with the hero's facing, the gold
+// diamond marks the objective's bearing, dots mark discovered landmarks.
+function paintCompass(now) {
+  const stripW = Math.min(460, view.w - 620);
+  if (stripW < 220) return;
+  const x = view.w / 2 - stripW / 2;
+  const y = 86;
+  hudPanel(x, y, stripW, 32, 0.66);
+  brush.save();
+  roundedRect(x + 4, y + 3, stripW - 8, 26, 10);
+  brush.clip();
+  const bearingOffset = (angle) => {
+    let diff = ((angle - hero.aim + Math.PI * 3) % TAU) - Math.PI;
+    return (diff / (Math.PI / 2)) * (stripW / 2);
+  };
+  const cardinals = [
+    ['N', -Math.PI / 2], ['NE', -Math.PI / 4], ['E', 0], ['SE', Math.PI / 4],
+    ['S', Math.PI / 2], ['SW', (3 * Math.PI) / 4], ['W', Math.PI], ['NW', (-3 * Math.PI) / 4],
+  ];
+  brush.textAlign = 'center';
+  for (const [label, angle] of cardinals) {
+    const offset = bearingOffset(angle);
+    if (Math.abs(offset) > stripW / 2 - 12) continue;
+    const major = label.length === 1;
+    brush.font = major ? '700 16px Georgia, serif' : '600 12px Georgia, serif';
+    brush.fillStyle = label === 'N' ? '#ff9e8a' : major ? '#fff6e0' : 'rgba(216,226,238,0.75)';
+    brush.fillText(label, view.w / 2 + offset, y + 22);
+    brush.fillRect(view.w / 2 + offset - 1, y + 25, 2, 5);
+  }
+  for (const mark of LANDMARKS) {
+    if (!run.discovered.has(mark.key)) continue;
+    const angle = Math.atan2(mark.y - hero.y, mark.x - hero.x);
+    const offset = bearingOffset(angle);
+    if (Math.abs(offset) > stripW / 2 - 10) continue;
+    disc(view.w / 2 + offset, y + 9, 3, 'rgba(255,243,214,0.85)');
+  }
+  const goal = currentGoal();
+  if (goal.target) {
+    const angle = Math.atan2(goal.target.y - hero.y, goal.target.x - hero.x);
+    const offset = clampNum(bearingOffset(angle), -stripW / 2 + 14, stripW / 2 - 14);
+    const pulse = 6 + Math.sin(now * 5) * 1.4;
+    brush.save();
+    brush.translate(view.w / 2 + offset, y + 16);
+    brush.rotate(Math.PI / 4);
+    brush.fillStyle = '#ffd97a';
+    brush.fillRect(-pulse / 1.4, -pulse / 1.4, pulse * 1.42, pulse * 1.42);
+    brush.restore();
+  }
+  brush.restore();
+  // Centre caret: the way the hero faces.
+  brush.fillStyle = '#ffd97a';
+  brush.beginPath();
+  brush.moveTo(view.w / 2 - 6, y - 2);
+  brush.lineTo(view.w / 2 + 6, y - 2);
+  brush.lineTo(view.w / 2, y + 6);
+  brush.closePath();
+  brush.fill();
 }
-cam.x = player.x; cam.y = player.y;
-statusEl.textContent = 'Emberfall Vale loaded. Talk to Elder Mira by the fountain.';
-let last = performance.now();
-function frame(now) {
-  const dt = clamp((now - last) / 1000, 0, 0.05); last = now;
-  if (!game.paused && !game.mapOpen) update(dt);
-  else if (game.bannerT > 0) game.bannerT -= dt;
-  drawScene(now / 1000);
-  requestAnimationFrame(frame);
+
+// Quest tracker: the whole Lantern Road as a checklist, with the live
+// distance to the objective and the landmark discovery count.
+function paintQuestTracker() {
+  const x = 18;
+  const y = 134;
+  const w = 254;
+  const rows = questChecklist();
+  const goal = currentGoal();
+  hudPanel(x, y, w, 44 + rows.length * 24 + 30, 0.72);
+  brush.textAlign = 'left';
+  brush.font = '700 13px Georgia, serif';
+  brush.fillStyle = '#ffd97a';
+  brush.fillText('✦ THE LANTERN ROAD', x + 16, y + 24);
+  brush.font = '600 13px Georgia, serif';
+  brush.fillStyle = '#bcd2e8';
+  brush.textAlign = 'right';
+  brush.fillText(`⌂ ${run.discovered.size}/${LANDMARKS.length}`, x + w - 14, y + 24);
+  rows.forEach((row, i) => {
+    const rowY = y + 50 + i * 24;
+    const glyph = row.state === 'done' ? '✓' : row.state === 'active' ? '▸' : '·';
+    brush.textAlign = 'left';
+    brush.font = '700 15px Georgia, serif';
+    brush.fillStyle = row.state === 'done' ? '#8ad8a8' : row.state === 'active' ? '#ffd97a' : 'rgba(216,226,238,0.55)';
+    brush.fillText(glyph, x + 16, rowY);
+    brush.font = row.state === 'active' ? '700 15px Georgia, serif' : '600 15px Georgia, serif';
+    brush.fillStyle = row.state === 'todo' ? 'rgba(216,226,238,0.6)' : '#fff6e0';
+    brush.fillText(row.label, x + 38, rowY);
+  });
+  brush.font = 'italic 600 13.5px Georgia, serif';
+  brush.fillStyle = '#ffe9a8';
+  const footer = goal.target
+    ? `→ ${goal.targetName} · ${metresTo(goal.target)} m`
+    : 'Every road is yours to wander.';
+  brush.fillText(footer, x + 16, y + 44 + rows.length * 24 + 16);
 }
-requestAnimationFrame(frame);
-// Test hook for headless verification (state only, no cheats in normal play).
-window.__emberfall = { player, game, BEACONS, shards, objective };
+
+// When the objective is off-screen, an arrow at the screen edge points
+// the way with its distance; on-screen it stays out of the picture.
+function paintObjectiveArrow(now) {
+  const goal = currentGoal();
+  if (!goal.target || run.mapOpen) return;
+  const targetX = sx(goal.target.x);
+  const targetY = sy(goal.target.y);
+  if (targetX > 70 && targetX < view.w - 70 && targetY > 70 && targetY < view.h - 70) return;
+  const angle = Math.atan2(targetY - view.h / 2, targetX - view.w / 2);
+  let edgeX = clampNum(view.w / 2 + Math.cos(angle) * (view.w / 2 - 64), 64, view.w - 64);
+  const edgeY = clampNum(view.h / 2 + Math.sin(angle) * (view.h / 2 - 64), 150, view.h - 120);
+  if (edgeX < 300 && edgeY < 360) edgeX = 300; // keep clear of the quest tracker
+  const bob = Math.sin(now * 4) * 4;
+  brush.save();
+  brush.translate(edgeX + Math.cos(angle) * bob, edgeY + Math.sin(angle) * bob);
+  brush.rotate(angle);
+  brush.fillStyle = 'rgba(18,24,36,0.82)';
+  brush.beginPath();
+  brush.arc(0, 0, 24, 0, TAU);
+  brush.fill();
+  brush.strokeStyle = 'rgba(255,217,122,0.8)';
+  brush.lineWidth = 2;
+  brush.stroke();
+  brush.fillStyle = '#ffd97a';
+  brush.beginPath();
+  brush.moveTo(14, 0);
+  brush.lineTo(-6, -9);
+  brush.lineTo(-2, 0);
+  brush.lineTo(-6, 9);
+  brush.closePath();
+  brush.fill();
+  brush.restore();
+  brush.font = '700 13px Georgia, serif';
+  brush.textAlign = 'center';
+  brush.fillStyle = '#ffe9c8';
+  brush.shadowColor = 'rgba(0,0,0,0.8)';
+  brush.shadowBlur = 5;
+  brush.fillText(`${metresTo(goal.target)} m`, edgeX, edgeY + 42);
+  brush.shadowBlur = 0;
+}
+
+function paintCentreOverlay(title, lines) {
+  brush.fillStyle = 'rgba(10,16,26,0.62)';
+  brush.fillRect(0, 0, view.w, view.h);
+  brush.textAlign = 'center';
+  brush.font = '700 52px Georgia, serif';
+  brush.fillStyle = '#fff3d6';
+  brush.shadowColor = 'rgba(0,0,0,0.8)';
+  brush.shadowBlur = 14;
+  brush.fillText(title, view.w / 2, view.h * 0.36);
+  brush.shadowBlur = 0;
+  brush.font = 'italic 600 20px Georgia, serif';
+  brush.fillStyle = '#ffe9a8';
+  lines.forEach((line, i) => brush.fillText(line, view.w / 2, view.h * 0.36 + 48 + i * 30));
+}
+
+function paintPauseMenu() {
+  brush.fillStyle = 'rgba(10,16,26,0.66)';
+  brush.fillRect(0, 0, view.w, view.h);
+  const w = Math.min(560, view.w - 80);
+  const x = view.w / 2 - w / 2;
+  const y = view.h / 2 - 218;
+  hudPanel(x, y, w, 436, 0.94);
+  brush.textAlign = 'center';
+  brush.font = '700 40px Georgia, serif';
+  brush.fillStyle = '#fff3d6';
+  brush.fillText('✦ Paused ✦', view.w / 2, y + 58);
+  brush.font = 'italic 600 16px Georgia, serif';
+  brush.fillStyle = '#ffe9a8';
+  brush.fillText('The vale holds its breath by lantern-light.', view.w / 2, y + 86);
+  const goal = currentGoal();
+  brush.font = '700 17px Georgia, serif';
+  brush.fillStyle = '#ffd97a';
+  brush.fillText(goal.headline, view.w / 2, y + 122);
+  const rows = questChecklist();
+  brush.font = '600 15.5px Georgia, serif';
+  rows.forEach((row, i) => {
+    const glyph = row.state === 'done' ? '✓' : row.state === 'active' ? '▸' : '·';
+    brush.fillStyle = row.state === 'done' ? '#8ad8a8' : row.state === 'active' ? '#fff6e0' : 'rgba(216,226,238,0.6)';
+    brush.fillText(`${glyph}  ${row.label}`, view.w / 2, y + 152 + i * 24);
+  });
+  const statsY = y + 152 + rows.length * 24 + 14;
+  brush.font = '600 15px Georgia, serif';
+  brush.fillStyle = '#d8e2ee';
+  brush.fillText(
+    `Level ${hero.level} · ◆ ${hero.shards} shards · ● ${hero.coins} coins · ⚔ ${run.foesFelled} foes felled · ⌂ ${run.discovered.size}/${LANDMARKS.length} landmarks`,
+    view.w / 2, statsY,
+  );
+  brush.font = '700 16px Georgia, serif';
+  brush.fillStyle = '#fff6e0';
+  brush.fillText('P / ESC — resume      H — help      R — restart', view.w / 2, statsY + 42);
+  brush.font = '600 14px Georgia, serif';
+  brush.fillStyle = '#bcd2e8';
+  brush.fillText(run.muted ? 'Sound is off — N to unmute' : 'Sound is on — N to mute', view.w / 2, statsY + 68);
+}
+
+function paintHelpPanel() {
+  brush.fillStyle = 'rgba(10,16,26,0.66)';
+  brush.fillRect(0, 0, view.w, view.h);
+  const w = Math.min(620, view.w - 80);
+  const x = view.w / 2 - w / 2;
+  const y = view.h / 2 - 238;
+  hudPanel(x, y, w, 476, 0.94);
+  brush.textAlign = 'center';
+  brush.font = '700 36px Georgia, serif';
+  brush.fillStyle = '#fff3d6';
+  brush.fillText('How to walk the Lantern Road', view.w / 2, y + 54);
+  const controls = [
+    ['WASD / arrows', 'move — the compass strip shows your facing'],
+    ['SHIFT', 'sprint on foot, gallop on Bramble'],
+    ['SPACE / mouse click', 'swing your sword toward the aim'],
+    ['E / ENTER', 'talk, light beacons, wake the Dawn Gate'],
+    ['F', 'whistle for Bramble, mount, dismount'],
+    ['M / TAB', 'world map with the golden quest route'],
+    ['P / ESC', 'pause menu      H — this help      N — sound'],
+  ];
+  controls.forEach(([keys, what], i) => {
+    const rowY = y + 102 + i * 34;
+    brush.textAlign = 'right';
+    brush.font = '700 16px Georgia, serif';
+    brush.fillStyle = '#ffd97a';
+    brush.fillText(keys, view.w / 2 - 18, rowY);
+    brush.textAlign = 'left';
+    brush.font = '600 15.5px Georgia, serif';
+    brush.fillStyle = '#fff6e0';
+    brush.fillText(what, view.w / 2 + 18, rowY);
+  });
+  brush.textAlign = 'center';
+  brush.font = 'italic 600 16px Georgia, serif';
+  brush.fillStyle = '#ffe9a8';
+  const tips = [
+    'Follow the golden dashes, the compass diamond, or the edge arrow.',
+    'Foes hunt wider at night — road lanterns are your friends.',
+    'Swim the river, or take a bridge. Bramble prefers dry hooves.',
+  ];
+  tips.forEach((tip, i) => brush.fillText(tip, view.w / 2, y + 102 + controls.length * 34 + 26 + i * 26));
+}
+
+function paintHud(now) {
+  // Top-left: title, level, hearts, stamina.
+  hudPanel(18, 18, 318, 104);
+  brush.textAlign = 'left';
+  brush.font = '700 19px Georgia, serif';
+  brush.fillStyle = '#ffe9c8';
+  brush.fillText('✦ Emberfall Vale', 36, 46);
+  brush.font = '600 14px Georgia, serif';
+  brush.fillStyle = '#bcd2e8';
+  brush.fillText(`Lanternkeeper · Level ${hero.level}`, 36, 68);
+  for (let heart = 0; heart < hero.maxHealth / 2; heart++) {
+    const hx = 40 + heart * 26;
+    const filled = hero.health >= (heart + 1) * 2;
+    const half = hero.health === heart * 2 + 1;
+    brush.font = '21px Georgia';
+    brush.fillStyle = filled || half ? '#ff7a8a' : 'rgba(255,255,255,0.25)';
+    brush.fillText('♥', hx - 8, 99);
+    if (half) {
+      brush.fillStyle = 'rgba(255,255,255,0.35)';
+      brush.fillText('♥', hx + 1, 99);
+    }
+  }
+  brush.fillStyle = 'rgba(255,255,255,0.18)';
+  roundedRect(196, 84, 118, 11, 5);
+  brush.fill();
+  brush.fillStyle = '#8ad8a8';
+  roundedRect(196, 84, 118 * (hero.stamina / 100), 11, 5);
+  brush.fill();
+  brush.font = '600 12px Georgia';
+  brush.fillStyle = '#d8e2ee';
+  brush.fillText('stamina', 196, 80);
+
+  // Top-centre: the current objective, with the compass strip beneath it.
+  const goal = currentGoal();
+  brush.font = '700 19px Georgia, serif';
+  const objectiveW = Math.min(view.w - 560, brush.measureText(goal.headline).width + 130);
+  if (objectiveW > 240) {
+    hudPanel(view.w / 2 - objectiveW / 2, 18, objectiveW, 58);
+    brush.textAlign = 'center';
+    brush.fillStyle = '#ffd97a';
+    brush.font = '700 13px Georgia';
+    brush.fillText('✦  QUEST — THE LANTERN ROAD  ✦', view.w / 2, 40);
+    brush.fillStyle = '#fff6e0';
+    brush.font = '700 18px Georgia, serif';
+    brush.fillText(goal.headline, view.w / 2, 64);
+  }
+  paintCompass(now);
+  paintQuestTracker();
+  paintObjectiveArrow(now);
+
+  // Bottom-left inventory chips.
+  const litCount = beaconTowers.filter((tower) => tower.lit).length;
+  const chips = [
+    `◆ Shards ${hero.shards}`,
+    `✦ Beacons ${litCount}/5`,
+    `● Coins ${hero.coins}`,
+    `⚔ Foes felled ${run.foesFelled}`,
+  ];
+  let chipX = 18;
+  brush.font = '700 15px Georgia, serif';
+  for (const chip of chips) {
+    const chipW = brush.measureText(chip).width + 30;
+    hudPanel(chipX, view.h - 58, chipW, 40, 0.72);
+    brush.fillStyle = '#ffe9c8';
+    brush.textAlign = 'center';
+    brush.fillText(chip, chipX + chipW / 2, view.h - 32);
+    chipX += chipW + 10;
+  }
+  // Clock and sky, bottom-right.
+  const hours = Math.floor(run.clock * 24);
+  const minutes = Math.floor((run.clock * 24 - hours) * 60);
+  const clockText = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+  const skyLabel = run.sky === 'rain' ? '☂ rain'
+    : run.sky === 'mist' ? '≈ mist'
+    : run.sky === 'fireflies' ? '✧ fireflies'
+    : nightDepth() > 0.3 ? '☾ night' : '☀ clear';
+  hudPanel(view.w - 196, view.h - 58, 178, 40, 0.72);
+  brush.textAlign = 'center';
+  brush.font = '700 15px Georgia, serif';
+  brush.fillStyle = '#ffe9c8';
+  brush.fillText(`${clockText} · ${skyLabel}`, view.w - 107, view.h - 32);
+  // Controls footer.
+  brush.font = '600 14.5px Georgia, serif';
+  brush.fillStyle = 'rgba(240,246,255,0.92)';
+  brush.shadowColor = 'rgba(0,0,0,0.75)';
+  brush.shadowBlur = 5;
+  brush.fillText('WASD move · SHIFT sprint · SPACE / click sword · E talk & light · F horse · M map · H help · P pause · N sound', view.w / 2, view.h - 72);
+  brush.shadowBlur = 0;
+
+  // Context prompt, toast, and place banners.
+  const prompt = !run.dialogue && !run.mapOpen ? findPrompt() : null;
+  if (prompt) {
+    brush.font = '700 17px Georgia, serif';
+    const promptW = brush.measureText(prompt.label).width + 40;
+    hudPanel(view.w / 2 - promptW / 2, view.h - 138, promptW, 42, 0.85);
+    brush.textAlign = 'center';
+    brush.fillStyle = '#fff6e0';
+    brush.fillText(prompt.label, view.w / 2, view.h - 111);
+  }
+  if (run.toastTimer > 0 && run.toast) {
+    brush.font = '700 17px Georgia, serif';
+    const toastW = Math.min(view.w - 80, brush.measureText(run.toast).width + 48);
+    hudPanel(view.w / 2 - toastW / 2, 128, toastW, 44, 0.86);
+    brush.textAlign = 'center';
+    brush.fillStyle = '#fff6e0';
+    brush.fillText(run.toast, view.w / 2, 156);
+  }
+  if (run.bannerTimer > 0) {
+    brush.save();
+    brush.globalAlpha = clampNum(run.bannerTimer, 0, 1);
+    brush.textAlign = 'center';
+    brush.font = '700 46px Georgia, serif';
+    brush.shadowColor = 'rgba(0,0,0,0.8)';
+    brush.shadowBlur = 12;
+    brush.fillStyle = '#fff3d6';
+    brush.fillText(run.banner, view.w / 2, view.h * 0.27);
+    brush.font = 'italic 600 19px Georgia, serif';
+    brush.fillStyle = '#ffe9a8';
+    brush.fillText(run.bannerSub, view.w / 2, view.h * 0.27 + 36);
+    brush.restore();
+  }
+  // Dialogue card with the speaker's portrait.
+  if (run.dialogue) {
+    const dialogue = run.dialogue;
+    const w = Math.min(760, view.w - 80);
+    const x = view.w / 2 - w / 2;
+    const y = view.h - 236;
+    hudPanel(x, y, w, 128, 0.92);
+    paintFigure(x + 58, y + 104, {
+      coat: dialogue.who.coat, hat: dialogue.who.hat, facing: 1, stride: now * 1.4, scale: 0.92,
+    });
+    brush.textAlign = 'left';
+    brush.font = '700 20px Georgia, serif';
+    brush.fillStyle = '#ffd97a';
+    brush.fillText(`${dialogue.who.name} · ${dialogue.who.role}`, x + 112, y + 38);
+    brush.font = 'italic 600 19px Georgia, serif';
+    brush.fillStyle = '#fff6e0';
+    wrapWords(`“${dialogue.pages[dialogue.page]}”`, x + 112, y + 70, w - 140, 25);
+    brush.font = '700 14px Georgia';
+    brush.fillStyle = '#bcd2e8';
+    brush.textAlign = 'right';
+    const isLast = dialogue.page >= dialogue.pages.length - 1;
+    brush.fillText(isLast ? 'E — farewell ▸' : 'E — continue ▸', x + w - 22, y + 112);
+    brush.textAlign = 'left';
+    brush.fillStyle = 'rgba(188,210,232,0.8)';
+    brush.fillText(`${dialogue.page + 1} / ${dialogue.pages.length}`, x + 112, y + 112);
+  }
+  if (run.paused) paintPauseMenu();
+  if (run.helpOpen) paintHelpPanel();
+  if (run.won && !run.paused && !run.helpOpen) {
+    const seconds = Math.round((performance.now() - run.startedAt) / 1000);
+    paintCentreOverlay('✦ The Dawn Gate Wakes ✦', [
+      'Every beacon burns and the Lantern Road shines end to end.',
+      `Level ${hero.level} · ${run.foesFelled} foes felled · ${hero.coins} coins · ${Math.floor(seconds / 60)}m ${seconds % 60}s`,
+      'Keep roaming the vale, or press R to play again.',
+    ]);
+  }
+}
+
+// ======================= scene assembly and loop ===========================
+
+function paintScene(now) {
+  brush.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
+  cameraWindow.x = camera.x - view.w / 2 + (screenShake ? between(-screenShake, screenShake) : 0);
+  cameraWindow.y = camera.y - view.h / 2 + (screenShake ? between(-screenShake, screenShake) : 0);
+  paintGround(now);
+  // Golden dashes on the ground toward the objective.
+  const goal = currentGoal();
+  if (goal.target && !run.mapOpen) {
+    brush.strokeStyle = 'rgba(255,207,94,0.55)';
+    brush.lineWidth = 5;
+    brush.setLineDash([16, 14]);
+    brush.lineDashOffset = -now * 60;
+    brush.lineCap = 'round';
+    brush.beginPath();
+    brush.moveTo(sx(hero.x), sy(hero.y + 10));
+    brush.quadraticCurveTo(
+      sx((hero.x + goal.target.x) / 2),
+      sy(Math.min(hero.y, goal.target.y) - 120),
+      sx(goal.target.x), sy(goal.target.y),
+    );
+    brush.stroke();
+    brush.setLineDash([]);
+  }
+  // Depth-sorted world: everything standing on the ground, back to front.
+  const layers = [];
+  for (const item of flora) {
+    if (inView(item.x, item.y, 220)) layers.push({ depth: item.y, paint: () => paintFlora(item, now) });
+  }
+  for (const structure of structures) {
+    if (inView(structure.x, structure.y, 460)) {
+      layers.push({ depth: structure.y + (structure.h || 0) / 2, paint: () => paintStructure(structure, now) });
+    }
+  }
+  for (const tower of beaconTowers) {
+    if (inView(tower.x, tower.y, 560)) layers.push({ depth: tower.y + 12, paint: () => paintBeaconTower(tower, now) });
+  }
+  for (const shard of shardPickups) {
+    if (!shard.taken && inView(shard.x, shard.y, 160)) {
+      layers.push({ depth: shard.y, paint: () => paintShard(shard, now) });
+    }
+  }
+  for (const drop of lootDrops) {
+    if (!inView(drop.x, drop.y, 80)) continue;
+    layers.push({
+      depth: drop.y,
+      paint: () => {
+        const bobY = sy(drop.y) - 8 + Math.sin(now * 5 + drop.x) * 3;
+        if (drop.kind === 'coin') {
+          disc(sx(drop.x), bobY, 8, '#ffd97a');
+          disc(sx(drop.x), bobY, 5.4, '#ffb340');
+          brush.font = '700 9px Georgia';
+          brush.textAlign = 'center';
+          brush.fillStyle = '#7a4a20';
+          brush.fillText('¢', sx(drop.x), bobY + 3.4);
+        } else {
+          brush.font = '22px Georgia';
+          brush.textAlign = 'center';
+          brush.fillStyle = '#ff7a8a';
+          brush.fillText('♥', sx(drop.x), bobY + 7);
+        }
+      },
+    });
+  }
+  for (const villager of villagers) {
+    if (!inView(villager.x, villager.y, 200)) continue;
+    layers.push({
+      depth: villager.y,
+      paint: () => {
+        paintFigure(sx(villager.x), sy(villager.y), {
+          coat: villager.coat, hat: villager.hat, facing: villager.facing,
+          stride: now * 1.6 + villager.homeX, name: villager.name, role: villager.role,
+        });
+        if (villager.name === 'Elder Mira' && run.quest === 0) {
+          const bobY = sy(villager.y) - 138 + Math.sin(now * 4) * 6;
+          disc(sx(villager.x), bobY, 15, '#ffd97a');
+          brush.font = '700 20px Georgia';
+          brush.textAlign = 'center';
+          brush.fillStyle = '#5e4028';
+          brush.fillText('!', sx(villager.x), bobY + 7);
+        }
+      },
+    });
+  }
+  for (const foe of foes) {
+    if (!foe.down && inView(foe.x, foe.y, 200)) layers.push({ depth: foe.y, paint: () => paintFoe(foe, now) });
+  }
+  for (const critter of wildlife) {
+    if (inView(critter.x, critter.y, 120)) layers.push({ depth: critter.y, paint: () => paintWildlife(critter, now) });
+  }
+  if (!hero.riding && inView(steed.x, steed.y, 200)) {
+    layers.push({
+      depth: steed.y,
+      paint: () => {
+        paintSteed(sx(steed.x), sy(steed.y), steed.facing, steed.gallop, false);
+        brush.font = '700 13px Georgia';
+        brush.textAlign = 'center';
+        brush.fillStyle = 'rgba(24,28,38,0.72)';
+        roundedRect(sx(steed.x) - 52, sy(steed.y) - 108, 104, 20, 10);
+        brush.fill();
+        brush.fillStyle = '#fff3d6';
+        brush.fillText('Bramble · F to ride', sx(steed.x), sy(steed.y) - 94);
+      },
+    });
+  }
+  layers.push({ depth: hero.y + 2, paint: () => paintHero(now) });
+  layers.sort((a, b) => a.depth - b.depth);
+  for (const layer of layers) layer.paint();
+  for (const spark of sparks) {
+    disc(sx(spark.x), sy(spark.y), Math.max(0.4, spark.radius * (1 - spark.age / spark.life)), spark.colour);
+  }
+  brush.font = '700 17px Georgia, serif';
+  brush.textAlign = 'center';
+  for (const text of risingText) {
+    brush.globalAlpha = clampNum(1.6 - text.age, 0, 1);
+    brush.fillStyle = text.colour;
+    brush.shadowColor = 'rgba(0,0,0,0.7)';
+    brush.shadowBlur = 4;
+    brush.fillText(text.text, sx(text.x), sy(text.y));
+  }
+  brush.globalAlpha = 1;
+  brush.shadowBlur = 0;
+  paintAtmosphere(now);
+  if (run.mapOpen) paintAtlas(now);
+  else { paintMinimap(now); paintHud(now); }
+}
+
+// Screenshot staging (?shot=…): real gameplay states arranged for the entry
+// screenshots — village start, atlas mid-quest, a lit beacon at dusk, and
+// the Dawn Gate finale with all five beacons burning.
+function stagePhotoScene(scene) {
+  if (scene === 'village') {
+    run.clock = 0.36;
+    run.bannerTimer = 6;
+  } else if (scene === 'map') {
+    run.quest = 2;
+    hero.shards = 3;
+    hero.level = 4;
+    hero.coins = 23;
+    run.foesFelled = 11;
+    shardPickups.slice(0, 9).forEach((shard) => { shard.taken = true; });
+    beaconTowers[0].lit = true;
+    beaconTowers[1].lit = true;
+    LANDMARKS.forEach((mark) => run.discovered.add(mark.key));
+    hero.x = 2650;
+    hero.y = 2050;
+    steed.x = 2580;
+    steed.y = 2120;
+    run.mapOpen = true;
+    run.bannerTimer = 0;
+  } else if (scene === 'beacon') {
+    run.quest = 2;
+    hero.shards = 2;
+    hero.level = 5;
+    hero.coins = 31;
+    run.foesFelled = 17;
+    shardPickups.slice(0, 8).forEach((shard) => { shard.taken = true; });
+    beaconTowers[1].lit = true;
+    beaconTowers[4].lit = true;
+    hero.x = 2090;
+    hero.y = 2410;
+    steed.x = 1990;
+    steed.y = 2500;
+    hero.facing = -1;
+    hero.aim = Math.PI;
+    run.clock = 0.76;
+    run.sky = 'fireflies';
+    run.banner = 'Lake Miren Beacon';
+    run.bannerSub = 'Two of five beacons burn — the vale is waking';
+    run.bannerTimer = 6;
+    LANDMARKS.forEach((mark) => run.discovered.add(mark.key));
+  } else if (scene === 'gate') {
+    run.quest = 3;
+    hero.level = 7;
+    hero.coins = 58;
+    run.foesFelled = 29;
+    hero.shards = 1;
+    shardPickups.forEach((shard) => { shard.taken = true; });
+    beaconTowers.forEach((tower) => { tower.lit = true; });
+    hero.x = 2650;
+    hero.y = 960;
+    steed.x = 2540;
+    steed.y = 1010;
+    hero.aim = -Math.PI / 2;
+    run.clock = 0.8;
+    run.sky = 'fireflies';
+    run.bannerTimer = 0;
+    announce('All five beacons burn — wake the Dawn Gate (E)');
+    LANDMARKS.forEach((mark) => run.discovered.add(mark.key));
+  }
+}
+stagePhotoScene(photoScene);
+camera.x = hero.x;
+camera.y = hero.y;
+liveRegion.textContent = 'Emberfall Vale loaded. Talk to Elder Mira by the fountain.';
+
+let previousFrame = performance.now();
+function frameLoop(now) {
+  const dt = clampNum((now - previousFrame) / 1000, 0, 0.05);
+  previousFrame = now;
+  if (!run.paused && !run.helpOpen && !run.mapOpen) simulate(dt);
+  else if (run.bannerTimer > 0) run.bannerTimer -= dt;
+  paintScene(now / 1000);
+  requestAnimationFrame(frameLoop);
+}
+requestAnimationFrame(frameLoop);
+
+// Read-only state hook for headless verification of the shipped game.
+window.__emberfall = { player: hero, game: run, BEACONS: beaconTowers, shards: shardPickups, objective: currentGoal };
